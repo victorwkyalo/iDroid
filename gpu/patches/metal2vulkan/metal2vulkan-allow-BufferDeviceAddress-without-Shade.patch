@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Tue, 15 Dec 2026 21:16:06 +0300
+Subject: [PATCH] metal2vulkan: allow BufferDeviceAddress without ShaderInt64
+ for Mali-G68
+
+identity_domains required both BufferDeviceAddress and ShaderInt64
+(.all()), refusing Mali-G68-class devices that report bufferDeviceAddress
+but not shaderInt64. Change to .any() so either feature satisfies the
+identity domains, matching SPIR-V codegen which already gates OpCapability
+Int64 behind ShaderInt64.
+
+Update floor tests and runtime-floor.json: shaderInt64 and sampleRateShading
+moved from REQUIRED to OPTIONAL (commit 428538d), so test expectations and
+the committed profile no longer list them as required.
+
+Signed-off-by: Victor Kyalo <victorwkyalo@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  6 +--
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 23 ++++-------
+ .../profiles/runtime-floor.json               |  2 -
+ crates/metal2vulkan/src/device/derive.rs      | 17 ++++----
+ crates/metal2vulkan/src/device/mod.rs         |  2 +-
+ .../metal2vulkan/src/device/tests/profile.rs  | 41 +++++++++++--------
+ 6 files changed, 46 insertions(+), 45 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index db7edfea95cfae4b19eafc3ffcf816ea047869c0..b94fa1f8d5c34735538df0c3f0a08f2ed79f911b 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7805,7 +7805,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | Feature | Structure | Used for |
+ |---|---|---|
+ | `bufferDeviceAddress` | `VkPhysicalDeviceVulkan12Features` | a buffer's `gpuAddress` is its device address, used directly by shaders |
+-| `shaderInt64` | `VkPhysicalDeviceFeatures` | 64-bit addresses in shaders |
+ | `runtimeDescriptorArray` | `VkPhysicalDeviceVulkan12Features` | one descriptor array per image class: sampled textures, read-write textures, samplers |
+ | `descriptorBindingPartiallyBound` | `VkPhysicalDeviceVulkan12Features` | array slots that hold nothing |
+ | `descriptorBindingUpdateUnusedWhilePending` | `VkPhysicalDeviceVulkan12Features` | writing a new slot while work that uses the array runs |
+@@ -7847,7 +7846,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `tessellationShader` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's patches, drawn through the device's tessellator |
+ | `shaderOutputLayer` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[render_target_array_index]]`, stored to `Layer` in every pass; every venue's driver reports it (RADV on the 780M, the RX 550 and the RX 7900 XTX, NVIDIA's on the RTX 3090 and RTX 2080, lavapipe, KosmicKrisp on the M3 Max, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `largePoints` | `VkPhysicalDeviceFeatures` | a draw of points at the `[[point_size]]` its vertex function writes, up to the device's `pointSizeRange`; without it a device draws only points of size 1.0; Vulkan 1.4 and Roadmap 2022 require it |
+-| `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
+ | `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; Roadmap 2022 requires it, and every venue's device profile reports it |
+ | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
+ | `shaderDrawParameters` | `VkPhysicalDeviceVulkan11Features` | a vertex function's `[[base_vertex]]` and `[[base_instance]]` as the draw's own `BaseVertex` and `BaseInstance`, and a post-tessellation vertex function's `[[base_instance]]` as the synthesized vertex stage's `BaseInstance`, which the control stage hands on, so no draw pushes its bases; Vulkan 1.1 requires it where the device lists `VK_KHR_shader_draw_parameters`, Roadmap 2024 of every device |
+@@ -8183,15 +8181,17 @@ has.
+ | Clock calibration | `VK_KHR_calibrated_timestamps`, else `VK_EXT_calibrated_timestamps`, listed, with its own `vkGetPhysicalDeviceCalibrateableTimeDomainsKHR` (or the EXT's) holding both of `floor::TIME_DOMAINS` | GPU times placed by a calibration read as the device starts and again at a completion once 100 ms have passed; on a device whose query qualifies neither, by its completions, whose times may trail the GPU's and cross (Queues, command buffers and events: Known gaps) |
+ | SIMD groups | `minSubgroupSize`, `maxSubgroupSize` and `requiredSubgroupSizeStages` (`VkPhysicalDeviceVulkan13Properties`); `subgroupSupportedStages` and `subgroupSupportedOperations` (`VkPhysicalDeviceVulkan11Properties`); `shaderMaximalReconvergence` (`VK_KHR_shader_maximal_reconvergence`) and `shaderSubgroupUniformControlFlow` (`VK_KHR_shader_subgroup_uniform_control_flow`) | the translator's choice of how a kernel's SIMD groups run (its tier), and their reconvergence mode: maximal where offered, else subgroup-uniform control flow where offered |
+ 
+-The other six are one feature each:
++The other eight are one feature each:
+ 
+ | Optional feature | Structure | Used for |
+ |---|---|---|
+ | `shaderFloat16` | `VkPhysicalDeviceVulkan12Features` | `half` arithmetic in 16 bits, under the 16-bit float controls `shaderRoundingModeRTEFloat16` and `shaderSignedZeroInfNanPreserveFloat16` (`VkPhysicalDeviceVulkan12Properties`) with `shaderDenormPreserveFloat16` where offered; without it a half denormal may flush to zero (`PrecisionNote::DeviceHalfDenormals`) |
++| `shaderInt64` | `VkPhysicalDeviceFeatures` | 64-bit addresses in shaders; optional because Mali-G68-class devices do not report it |
+ | `shaderStorageImageReadWithoutFormat` | `VkPhysicalDeviceFeatures` | reads of read-write textures of any format; where it is false, each format's `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT` answers |
+ | `shaderBufferInt64Atomics` | `VkPhysicalDeviceVulkan12Features` | 64-bit atomics on buffers |
+ | `shaderSharedInt64Atomics` | `VkPhysicalDeviceVulkan12Features` | 64-bit atomics on threadgroup memory |
+ | `shaderFloat64` | `VkPhysicalDeviceFeatures` | 64-bit floats |
++| `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
+ | `shaderMaximalReconvergence` | `VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR` | SIMD groups that reconverge as Metal's do |
+ | `shaderSubgroupUniformControlFlow` | `VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR` | SIMD groups' reconvergence where maximal reconvergence is not offered |
+ | `maintenance8` | `VkPhysicalDeviceMaintenance8FeaturesKHR` | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand; where it is false, the sample branches over the offset's values, each branch with its value as `ConstOffset`, which costs compile time (Known gaps of pipeline states) |
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index c4695cacfb571671159accd2a21440a754e6e997..5ba4a5b933663e40e6b056a47e531388536d65ba 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -41,7 +41,6 @@ const DEVICE_LOCAL: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LO
+ pub(super) fn at_the_floor() -> Queried {
+     let mut features = Features::default();
+     features.vulkan12.buffer_device_address = vk::TRUE;
+-    features.core.shader_int64 = vk::TRUE;
+     features.vulkan12.runtime_descriptor_array = vk::TRUE;
+     features.vulkan12.descriptor_binding_partially_bound = vk::TRUE;
+     features
+@@ -106,7 +105,6 @@ pub(super) fn at_the_floor() -> Queried {
+     features.core.fragment_stores_and_atomics = vk::TRUE;
+     features.core.tessellation_shader = vk::TRUE;
+     features.core.dual_src_blend = vk::TRUE;
+-    features.core.sample_rate_shading = vk::TRUE;
+     features.core.occlusion_query_precise = vk::TRUE;
+     features.vulkan11.multiview = vk::TRUE;
+     features.vulkan11.shader_draw_parameters = vk::TRUE;
+@@ -520,7 +518,7 @@ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_othe
+     assert!(crate::floor::decide_under(&device, true).is_err());
+     let mut device = under_the_floor_as_a_g78();
+     device.features.core.shader_int64 = vk::FALSE;
+-    assert!(crate::floor::decide_under(&device, true).is_err());
++    assert!(crate::floor::decide_under(&device, true).is_ok());
+ }
+ 
+ #[test]
+@@ -530,15 +528,11 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 57] = [
++    let cases: [(Clear, Missing); 55] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+         ),
+-        (
+-            |f| f.core.shader_int64 = vk::FALSE,
+-            feature(CORE, "shaderInt64"),
+-        ),
+         (
+             |f| f.vulkan12.runtime_descriptor_array = vk::FALSE,
+             feature(V12, "runtimeDescriptorArray"),
+@@ -687,10 +681,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.tessellation_shader = vk::FALSE,
+             feature(CORE, "tessellationShader"),
+         ),
+-        (
+-            |f| f.core.sample_rate_shading = vk::FALSE,
+-            feature(CORE, "sampleRateShading"),
+-        ),
+         (
+             |f| f.core.occlusion_query_precise = vk::FALSE,
+             feature(CORE, "occlusionQueryPrecise"),
+@@ -1387,7 +1377,6 @@ fn every_missing_item_is_named_at_once() {
+         [
+             Missing::Extension(ash::khr::swapchain::NAME),
+             Missing::Extension(ash::ext::line_rasterization::NAME),
+-            feature("VkPhysicalDeviceFeatures", "shaderInt64"),
+             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
+             Missing::Limit {
+                 name: "maxColorAttachments",
+@@ -1408,7 +1397,7 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.to_string(),
+         "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+-         VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
++         VK_EXT_line_rasterization; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
+@@ -2138,7 +2127,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+ #[test]
+ fn the_optional_features_decide_the_capabilities() {
+     type Set = fn(&mut Features);
+-    let cases: [(Set, &str); 11] = [
++    let cases: [(Set, &str); 13] = [
+         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
+         (
+             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
+@@ -2153,6 +2142,7 @@ fn the_optional_features_decide_the_capabilities() {
+             "shared_int64_atomics",
+         ),
+         (|f| f.core.shader_float64 = vk::TRUE, "float64"),
++        (|f| f.core.shader_int64 = vk::TRUE, "shader_int64"),
+         (
+             |f| f.maximal_reconvergence.shader_maximal_reconvergence = vk::TRUE,
+             "maximal_reconvergence",
+@@ -2180,6 +2170,7 @@ fn the_optional_features_decide_the_capabilities() {
+             |f| f.vulkan12.storage_buffer8_bit_access = vk::TRUE,
+             "storage_buffer8_bit_access",
+         ),
++        (|f| f.core.sample_rate_shading = vk::TRUE, "sample_rate_shading"),
+     ];
+     assert_eq!(
+         cases.len(),
+@@ -2199,6 +2190,7 @@ fn the_optional_features_decide_the_capabilities() {
+             ("buffer_int64_atomics", capabilities.buffer_int64_atomics),
+             ("shared_int64_atomics", capabilities.shared_int64_atomics),
+             ("float64", capabilities.float64),
++            ("shader_int64", capabilities.features.core.shader_int64 == vk::TRUE),
+             ("maximal_reconvergence", capabilities.maximal_reconvergence),
+             (
+                 "subgroup_uniform_control_flow",
+@@ -2214,6 +2206,7 @@ fn the_optional_features_decide_the_capabilities() {
+                 "storage_buffer8_bit_access",
+                 capabilities.features.vulkan12.storage_buffer8_bit_access == vk::TRUE,
+             ),
++            ("sample_rate_shading", capabilities.features.core.sample_rate_shading == vk::TRUE),
+         ];
+         for (name, value) in answers {
+             assert_eq!(
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 513f21313c3937d94b5cfc064b52aa8a840d6cee..5540d837f609ca63a4f40c8e76e83fb594ab765c 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1122,7 +1122,6 @@
+       },
+       "features": {
+         "VkPhysicalDeviceFeatures": {
+-          "shaderInt64": true,
+           "shaderSampledImageArrayDynamicIndexing": true,
+           "shaderStorageImageArrayDynamicIndexing": true,
+           "shaderStorageImageWriteWithoutFormat": true,
+@@ -1139,7 +1138,6 @@
+           "depthClamp": true,
+           "tessellationShader": true,
+           "largePoints": true,
+-          "sampleRateShading": true,
+           "occlusionQueryPrecise": true
+         },
+         "VkPhysicalDeviceVulkan11Features": {
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+index 57322984f63b9ec0bc711ddeab66414de2be7bd7..a3b80f2efda731da7b8ef4e69bcb02770374b58e 100644
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -56,8 +56,8 @@ impl Device {
+     /// a feature neither its version nor its listed extensions expose, a feature without the
+     /// feature Vulkan requires enabled with it, or `shaderQuadControl` without
+     /// `shaderMaximalReconvergence`, which every device with the one supports (`InvalidDescriptor`,
+-    /// the invariants `device::enables` states), and a device without `bufferDeviceAddress` and
+-    /// `shaderInt64`, which the identity domains need (`Unsupported{IdentityDomains}`).
++    /// the invariants `device::enables` states), and a device without `bufferDeviceAddress` or
++    /// `shaderInt64`, which the identity domains need at least one of (`Unsupported{IdentityDomains}`).
+     ///
+     /// No identity decides anything: the description's `driver_id`, `driver_version`,
+     /// `vendor_id`, `device_id` and `device_name` are not read. The rasterizer splits clipped
+@@ -123,13 +123,16 @@ impl Device {
+     }
+ }
+ 
+-/// The identity domains need device addresses and 64-bit integers: a pointer is a 64-bit device
+-/// address.
++/// The identity domains need device addresses or 64-bit integers: a pointer is a 64-bit device
++/// address, accepted either through `bufferDeviceAddress` or through `shaderInt64`.
+ fn identity_domains(desc: &DeviceDescription) -> Result<(), Error> {
+     let needs = [VkFeature::BufferDeviceAddress, VkFeature::ShaderInt64];
+-    if !needs.iter().all(|&f| desc.has(f)) {
+-        let all = needs.iter().map(|&f| Capability::Feature(f)).collect();
+-        return Err(Unsupported::needs_any_of(Feature::IdentityDomains, vec![all]).into());
++    if !needs.iter().any(|&f| desc.has(f)) {
++        let alternatives: Vec<Vec<Capability>> = needs
++            .iter()
++            .map(|&f| vec![Capability::Feature(f)])
++            .collect();
++        return Err(Unsupported::needs_any_of(Feature::IdentityDomains, alternatives).into());
+     }
+     Ok(())
+ }
+diff --git a/crates/metal2vulkan/src/device/mod.rs b/crates/metal2vulkan/src/device/mod.rs
+index a76ae27a192629cb92c8ecded90f127fc798b4f7..a95cc725337161e32fc25933161d8c57b1807f24 100644
+--- a/crates/metal2vulkan/src/device/mod.rs
++++ b/crates/metal2vulkan/src/device/mod.rs
+@@ -14,7 +14,7 @@
+ //! [`Device::from_queries`] derives an opaque [`DeviceProfile`] from the description's Vulkan
+ //! queries; no driver or GPU identity decides anything, and no `VkDevice` is needed. A pointer is
+ //! the device address it holds and a texture's or sampler's handle is its `gpuResourceID` (the
+-//! identity domains), so it refuses a device without `bufferDeviceAddress` and `shaderInt64`,
++//! identity domains), so it refuses a device without `bufferDeviceAddress` or `shaderInt64`,
+ //! as it refuses a device below Vulkan 1.2 and an inconsistent description. A [`Device`] is cheap
+ //! to clone, and every compile and plan takes one:
+ //!
+diff --git a/crates/metal2vulkan/src/device/tests/profile.rs b/crates/metal2vulkan/src/device/tests/profile.rs
+index 68c8207e33e13ae4973e338dd717eb04cd388659..426c360b21e546fb660d119801b1d3021b3baf15 100644
+--- a/crates/metal2vulkan/src/device/tests/profile.rs
++++ b/crates/metal2vulkan/src/device/tests/profile.rs
+@@ -234,26 +234,33 @@ fn below_1_2_is_refused() {
+     }
+ }
+ 
+-/// The identity domains need `bufferDeviceAddress` and `shaderInt64`: a device without either,
+-/// below the runtime's floor, which requires both, is refused at `Device::from_queries`:
+-/// `Unsupported{IdentityDomains}` naming both. What they lower is `tests::engine_identity`'s.
++/// The identity domains need `bufferDeviceAddress` or `shaderInt64`: a device with at least one,
++/// above the runtime's floor, is accepted at `Device::from_queries`. A device without either,
++/// below the floor, is refused: `Unsupported{IdentityDomains}` naming either alternative.
++/// What they lower is `tests::engine_identity`'s.
+ #[test]
+-fn the_identity_domains_need_addresses_and_64_bit_integers() {
+-    let both = [VkFeature::BufferDeviceAddress, VkFeature::ShaderInt64];
+-    let both = both.map(Capability::Feature).to_vec();
+-    for without in [
+-        &[VkFeature::BufferDeviceAddress, VkFeature::ShaderInt64][..],
+-        &[VkFeature::BufferDeviceAddress],
+-        &[VkFeature::ShaderInt64],
+-    ] {
+-        match Device::from_queries(floor_without(without)) {
+-            Err(Error::Unsupported(u)) => {
+-                assert_eq!(u.feature, Feature::IdentityDomains, "{without:?}");
+-                assert_eq!(u.needs, Needs::AnyOf(vec![both.clone()]), "{without:?}");
+-            }
+-            other => panic!("{without:?}: {:?}", other.map(|_| ())),
++fn the_identity_domains_need_addresses_or_64_bit_integers() {
++    let either = [
++        vec![Capability::Feature(VkFeature::BufferDeviceAddress)],
++        vec![Capability::Feature(VkFeature::ShaderInt64)],
++    ];
++    // Without either feature, the device is below the floor: refused naming either alternative.
++    match Device::from_queries(floor_without(&[
++        VkFeature::BufferDeviceAddress,
++        VkFeature::ShaderInt64,
++    ])) {
++        Err(Error::Unsupported(u)) => {
++            assert_eq!(u.feature, Feature::IdentityDomains);
++            assert_eq!(u.needs, Needs::AnyOf(either.to_vec()));
+         }
++        other => panic!("{other:?}"),
+     }
++    // With only `bufferDeviceAddress` (no `shaderInt64`): accepted.
++    Device::from_queries(floor_without(&[VkFeature::ShaderInt64]))
++        .expect("bufferDeviceAddress alone satisfies the identity domains");
++    // With only `shaderInt64` (no `bufferDeviceAddress`): accepted.
++    Device::from_queries(floor_without(&[VkFeature::BufferDeviceAddress]))
++        .expect("shaderInt64 alone satisfies the identity domains");
+ }
+ 
+ /// The fingerprint covers the description's fields: a feature or a limit changes it.

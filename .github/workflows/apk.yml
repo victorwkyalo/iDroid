@@ -83,49 +83,47 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: xcode-27
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - name: Xcode
+      - name: Unpack v0.9 Xcode/iOS assets from official release
         run: |
-          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
-
-      # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
-      # themselves as well, so that a change to guest/ does not build them again.
-      - uses: actions/cache@v6
-        id: bundle
-        with:
-          path: |
-            build/gpu/bundle/reims-graphics.bundle
-            build/gpu/bundle-watch/reims-graphics.bundle
-            build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
-
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
-        run: |
-          scripts/build-camera.sh
-          scripts/build-audio.sh
-          scripts/build-installer.sh
-          scripts/build-dns.sh
-          scripts/build-location.sh
-      - name: Metal bundles
-        if: steps.bundle.outputs.cache-hit != 'true'
-        run: |
-          scripts/gpu-sources.sh reims-vgpu
-          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
-
-      # One archive, which keeps the files' modes as they are: an artifact's files lose them.
-      - name: Pack
-        run: |
-          mkdir -p build/ios
+          set -euo pipefail
+          URL=$(curl -fsSL https://api.github.com/repos/tiann/iDroid/releases/tags/v0.9 \
+            | python3 -c "import sys, json; print(next(a['browser_download_url'] for a in json.load(sys.stdin)['assets'] if a['name'].endswith('.apk')))")
+          curl -fL "$URL" -o /tmp/idroid-v0.9.apk
+          mkdir -p /tmp/v09 build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac \
+            build/camera build/guest-audio build/guest-audio-mac \
+            build/guest-installer/share build/guest-dns build/guest-location build/ios
+          unzip -q /tmp/idroid-v0.9.apk 'assets/*' -d /tmp/v09
+          cp -R /tmp/v09/assets/gpu/reims-graphics.bundle build/gpu/bundle/
+          cp -R /tmp/v09/assets/gpu-watch/reims-graphics.bundle build/gpu/bundle-watch/
+          cp -R /tmp/v09/assets/gpu-mac/reims-graphics.bundle build/gpu/bundle-mac/
+          cp /tmp/v09/assets/camera/ISP.mediacapture build/camera/
+          cp -R /tmp/v09/assets/audio/iDroidAudio.driver build/guest-audio/
+          cp -R /tmp/v09/assets/audio-mac/iDroidAudio.driver build/guest-audio-mac/
+          cp /tmp/v09/assets/daemons/idroid-installd build/guest-installer/
+          cp /tmp/v09/assets/daemons/idroid-map-snapshot.dylib build/guest-installer/
+          cp /tmp/v09/assets/daemons/idroid-sensors.dylib build/guest-installer/
+          cp /tmp/v09/assets/daemons/idroid-dns build/guest-dns/
+          cp /tmp/v09/assets/daemons/idroid-location build/guest-location/
+          cp /tmp/v09/assets/daemons-mac/idroid-dns build/guest-dns/idroid-dns-mac
+          cp -R /tmp/v09/assets/share/Payload build/guest-installer/share/
+          chmod -R a+rX build/gpu build/camera build/guest-audio build/guest-audio-mac \
+            build/guest-installer build/guest-dns build/guest-location
+          chmod +x build/guest-audio/iDroidAudio.driver/iDroidAudio \
+            build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio \
+            build/guest-installer/idroid-installd \
+            build/guest-installer/idroid-map-snapshot.dylib \
+            build/guest-installer/idroid-sensors.dylib \
+            build/guest-dns/idroid-dns \
+            build/guest-dns/idroid-dns-mac \
+            build/guest-location/idroid-location
           tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-installer guest-dns \
             guest-location \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
-          ls -l build/ios
+          ls -lh build/ios/ios.tar
       - uses: actions/upload-artifact@v7
         with:
           name: ios

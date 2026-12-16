@@ -1610,14 +1610,6 @@ class Host {
           memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
           RgfxSizeAndAlign ans = {};
           bool answered = lookup_size_cache(key, &ans);
-          if (!answered &&
-              rvg_graphics_device_heap_texture_size(device_, struct_in, size,
-                                                    reinterpret_cast<uint8_t*>(&ans), sizeof(ans)) == RVG_OK &&
-              ans.header.type == RGFX_EVT_SIZE_AND_ALIGN) {
-            ans.header.seqno = 0;
-            if (ans.status == RGFX_STATUS_OK) store_size_cache(key, ans);
-            answered = true;
-          }
           if (answered) {
             ans.header.seqno = 0;
             const auto* raw = reinterpret_cast<const uint8_t*>(&ans);

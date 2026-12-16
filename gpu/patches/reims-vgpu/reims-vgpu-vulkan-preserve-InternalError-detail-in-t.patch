@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Wed, 16 Dec 2026 12:42:55 +0300
+Subject: [PATCH] reims-vgpu-vulkan: preserve InternalError detail in
+ translator_structure
+
+Signed-off-by: Victor Kyalo <victorwkyalo@gmail.com>
+---
+ .../src/rt_platform/unbuilt.rs                | 66 ++++++++++++-------
+ 1 file changed, 42 insertions(+), 24 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+index e5c1f35e23c52a1c235266916da8dc941b1ce960..ba97d9c14b53e2803b8e1cfc409fa1efb2548e1f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -601,33 +601,51 @@ const TRANSLATOR_STRUCTURE_MOST: usize = 300;
+ /// `Internal`, ...) and holds its detail: an `InvalidInput`'s kind, such as `Container(BadMagic)`
+ /// or `Abi(UnknownKey)`, and where in the input it was found. Every string in the debug is
+ /// replaced by `_`. Those strings are the guest's names (a function's, an entry point's, a
+-/// symbol's, what the reader saw in its metadata) and the translator's own texts (an internal
+-/// error's detail, a metadata key), which can quote the guest's names. The debug prints each
+-/// string quoted, its own quotes escaped. At most [`TRANSLATOR_STRUCTURE_MOST`] characters.
++/// symbol's, what the reader saw in its metadata) and the translator's own texts (a metadata key),
++/// which can quote the guest's names. The debug prints each string quoted, its own quotes
++/// escaped. An `Internal` error's `detail` field is printed as its actual string content rather
++/// than `_`, so that diagnostics reach the log. At most [`TRANSLATOR_STRUCTURE_MOST`] characters.
+ fn translator_structure(error: &metal2vulkan::error::Error) -> String {
+-    let debug = format!("{error:?}");
+-    let mut said = String::with_capacity(debug.len());
+-    let (mut quoted, mut escaped) = (false, false);
+-    for c in debug.chars() {
+-        if quoted {
+-            match (escaped, c) {
+-                (true, _) => escaped = false,
+-                (false, '\\') => escaped = true,
+-                (false, '"') => quoted = false,
+-                (false, _) => {}
++    match error {
++        metal2vulkan::error::Error::Internal(internal) => {
++            let mut said = String::with_capacity(internal.detail.len() + 50);
++            said.push_str("Internal(InternalError { kind: ");
++            said.push_str(&format!("{:?}", internal.kind));
++            said.push_str(", detail: ");
++            said.push_str(&internal.detail);
++            said.push_str(" })");
++            if said.len() > TRANSLATOR_STRUCTURE_MOST {
++                said.truncate(TRANSLATOR_STRUCTURE_MOST);
++                said.push('…');
+             }
+-        } else if c == '"' {
+-            quoted = true;
+-            said.push('_');
+-        } else {
+-            said.push(c);
++            said
++        }
++        _ => {
++            let debug = format!("{error:?}");
++            let mut said = String::with_capacity(debug.len());
++            let (mut quoted, mut escaped) = (false, false);
++            for c in debug.chars() {
++                if quoted {
++                    match (escaped, c) {
++                        (true, _) => escaped = false,
++                        (false, '\\') => escaped = true,
++                        (false, '"') => quoted = false,
++                        (false, _) => {}
++                    }
++                } else if c == '"' {
++                    quoted = true;
++                    said.push('_');
++                } else {
++                    said.push(c);
++                }
++            }
++            if let Some((at, _)) = said.char_indices().nth(TRANSLATOR_STRUCTURE_MOST) {
++                said.truncate(at);
++                said.push('…');
++            }
++            said
+         }
+     }
+-    if let Some((at, _)) = said.char_indices().nth(TRANSLATOR_STRUCTURE_MOST) {
+-        said.truncate(at);
+-        said.push('…');
+-    }
+-    said
+ }
+ 
+ /// The code [`detail_line`] names for rt's `error`: a pixel format's own for `Gap::TextureFormat`
+@@ -1377,7 +1395,7 @@ mod tests {
+         let internal = Translator::Internal(InternalError::new(InternalKind::Invariant, detail));
+         assert_eq!(
+             translator_structure(&internal),
+-            "Internal(InternalError { kind: Invariant, detail: _ })"
++            r#"Internal(InternalError { kind: Invariant, detail: a "secret_fn" \ of the guest's })"#
+         );
+         let blocks = [7; 200];
+         let long = Translator::InvalidInput(InputError::new(

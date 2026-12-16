@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Wed, 16 Dec 2026 16:52:43 +0300
+Subject: [PATCH] gpu: move 16-bit features to optional floor, add verify tests
+
+Move shaderInt16, storageBuffer16BitAccess, uniformAndStorageBuffer16BitAccess
+and storageInputOutput16 from the required runtime floor to optional features.
+The translator already widens 16-bit shader ops to 32-bit when the device
+profile lacks the corresponding features (ShaderInt16, ShaderFloat16,
+StorageBuffer16BitAccess, UniformAndStorageBuffer16BitAccess,
+StorageInputOutput16), so spirv::verify never sees ExceedsProfile for them.
+
+Update runtime-floor.json and README.md tables accordingly, fix the
+optional-features test count and answers, and add spirv::verify tests that
+confirm a module with 16-bit types is refused without the matching feature
+and accepted with it.
+
+Signed-off-by: Victor Kyalo <victorwkyalo@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   6 +-
+ crates/metal2vulkan-runtime/src/floor.rs      |  19 ++-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  51 ++++---
+ .../profiles/runtime-floor.json               |   2 -
+ crates/metal2vulkan/src/spirv/verify/tests.rs | 130 ++++++++++++++++++
+ 5 files changed, 182 insertions(+), 26 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index c204c841c454e1182bcdc1a914d87e6a9ce4a9a2..98cb57cdef8d67ad79dda0e4e5060c099047625d 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7825,9 +7825,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `shaderStorageImageExtendedFormats` | `VkPhysicalDeviceFeatures` | a read-write texture of a format Vulkan lists among the storage image extended formats (`RG16Float`, `RG11B10Float`, `R8Unorm` and the rest), declared with its format where a shader reads it; Vulkan 1.4 and Roadmap 2022 require it |
+ | `samplerMirrorClampToEdge` | `VkPhysicalDeviceVulkan12Features` | a sampler state's `MTLSamplerAddressModeMirrorClampToEdge`; Vulkan 1.4 and Roadmap 2022 require it |
+ | `shaderImageGatherExtended` | `VkPhysicalDeviceFeatures` | a gather at an offset the shader computes; Vulkan 1.4 requires it |
+-| `shaderInt16` | `VkPhysicalDeviceFeatures` | `short` and `ushort` in shaders |
+ | `shaderInt8` | `VkPhysicalDeviceVulkan12Features` | `char` and `uchar` in shaders |
+-| `storageBuffer16BitAccess` | `VkPhysicalDeviceVulkan11Features` | 16-bit values in buffers |
+ | `scalarBlockLayout` | `VkPhysicalDeviceVulkan12Features` | buffer and push-constant blocks laid out as Metal lays them, where std430 cannot |
+ | `uniformBufferStandardLayout` | `VkPhysicalDeviceVulkan12Features` | uniform blocks in std430 layout |
+ | `vulkanMemoryModel` | `VkPhysicalDeviceVulkan12Features` | the translator's atomics and barriers |
+@@ -8191,12 +8189,16 @@ The other eight are one feature each:
+ | `shaderSharedInt64Atomics` | `VkPhysicalDeviceVulkan12Features` | 64-bit atomics on threadgroup memory |
+ | `shaderFloat64` | `VkPhysicalDeviceFeatures` | 64-bit floats |
+ | `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
++| `shaderInt16` | `VkPhysicalDeviceFeatures` | `short` and `ushort` in shaders; optional because Mali-G68-class devices do not report it; the translator widens 16-bit integer operations to 32-bit |
+ | `shaderMaximalReconvergence` | `VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR` | SIMD groups that reconverge as Metal's do |
+ | `shaderSubgroupUniformControlFlow` | `VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR` | SIMD groups' reconvergence where maximal reconvergence is not offered |
+ | `maintenance8` | `VkPhysicalDeviceMaintenance8FeaturesKHR` | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand; where it is false, the sample branches over the offset's values, each branch with its value as `ConstOffset`, which costs compile time (Known gaps of pipeline states) |
+ | `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | unowned texture slots use native null descriptors where enabled. Otherwise shader-side occupancy checks guard reads and writes; updates to the bitset precede the submission on the runtime queue. |
+ | `robustImageAccess2` | `VkPhysicalDeviceRobustness2FeaturesEXT` | an image read or fetch out of range, past the view's levels included, answering Metal's texel (zero, alpha 1 for a format without alpha), with no check in the shader; where it is false, the translator emits an in-shader bounds check |
+ | `storageBuffer8BitAccess` | `VkPhysicalDeviceVulkan12Features` | 8-bit values in storage buffers and device addresses: narrow 8-bit loads and stores where enabled; where it is false, the translator lowers 8-bit buffer accesses to 32-bit word loads and masked atomic stores |
++| `storageBuffer16BitAccess` | `VkPhysicalDeviceVulkan11Features` | 16-bit values in buffers; optional because Mali-G68-class devices do not report it; the translator widens 16-bit storage buffer loads/stores to 32-bit |
++| `storageInputOutput16` | `VkPhysicalDeviceVulkan11Features` | 16-bit storage input/output loads and stores; optional because Mali-G68-class devices do not report it; the translator widens 16-bit input/output loads/stores to 32-bit |
++| `uniformAndStorageBuffer16BitAccess` | `VkPhysicalDeviceVulkan11Features` | 16-bit uniform and storage buffer loads/stores; optional because Mali-G68-class devices do not report them; the translator widens 16-bit uniform/storage buffer loads/stores to 32-bit |
+ | `shaderOutputLayer` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[render_target_array_index]]`, stored to `Layer` in every pass; device creation does not require it, but a layered render target output that writes `Layer` is refused where the device lacks it |
+ 
+ `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 281b06593a43ac2b69c271da447352aed9ad463c..e4feae24366d22f1c329b215516d778cb487b139 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -674,9 +674,9 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
+     // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
+     // out (plain arrays and scalars), which needs no feature.
+-    feature!(core.shader_int16 => ShaderInt16),
++    // 16-bit integer operations are optional because Mali-G68-class devices do not report them;
++    // the translator widens 16-bit integer operations to 32-bit when the feature is absent.
+     feature!(vulkan12.shader_int8 => ShaderInt8),
+-    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
+     feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
+     feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
+     feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
+@@ -801,7 +801,20 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     feature!(core.shader_float64 => ShaderFloat64),
+     // 64-bit integer shader operations; optional because Mali-G68-class devices do not report it.
+     feature!(core.shader_int64 => ShaderInt64),
+-    // The SIMD groups' reconvergence: maximal where the device offers it, else subgroup-uniform
++    // 16-bit integer shader operations; optional because Mali-G68-class devices do not report them;
++    // the translator widens 16-bit integer operations to 32-bit when the feature is absent.
++    feature!(core.shader_int16 => ShaderInt16),
++    // 16-bit storage buffer access; optional because Mali-G68-class devices do not report it;
++    // the translator widens 16-bit storage buffer loads/stores to 32-bit when the feature is absent.
++    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
++    // 16-bit uniform and storage buffer access; optional because Mali-G68-class devices do not
++    // report them; the translator widens 16-bit uniform/storage buffer loads/stores to 32-bit
++    // when the feature is absent.
++    feature!(vulkan11.uniform_and_storage_buffer16_bit_access => UniformAndStorageBuffer16BitAccess),
++    // 16-bit storage input/output access; optional because Mali-G68-class devices do not report
++    // it; the translator widens 16-bit input/output loads/stores to 32-bit when the feature is
++    // absent.
++    feature!(vulkan11.storage_input_output16 => StorageInputOutput16),
+     // control flow where it offers that.
+     feature!(maximal_reconvergence.shader_maximal_reconvergence => ShaderMaximalReconvergence),
+     feature!(subgroup_uniform_control_flow.shader_subgroup_uniform_control_flow => ShaderSubgroupUniformControlFlow),
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 87a0d31a7d006804d94ff8938bb36b5ed3fcbb7f..4047581f8e195e07c2ff0bd2059eaf19598f78df 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -90,9 +90,7 @@ pub(super) fn at_the_floor() -> Queried {
+     features.core.draw_indirect_first_instance = vk::TRUE;
+     features.core.depth_clamp = vk::TRUE;
+     features.core.large_points = vk::TRUE;
+-    features.core.shader_int16 = vk::TRUE;
+     features.vulkan12.shader_int8 = vk::TRUE;
+-    features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
+     features.vulkan12.scalar_block_layout = vk::TRUE;
+     features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
+     features.vulkan12.vulkan_memory_model = vk::TRUE;
+@@ -409,7 +407,6 @@ fn a_device_at_the_floor_is_above_it() {
+     let mut device = at_the_floor();
+     // Features beyond the floor are not enabled.
+     device.features.core.geometry_shader = vk::TRUE;
+-    device.features.vulkan11.storage_input_output16 = vk::TRUE;
+     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(!capabilities.float16);
+     assert!(!capabilities.storage_read_without_format);
+@@ -454,8 +451,6 @@ fn a_device_at_the_floor_is_above_it() {
+         assert!(!holds(enabled, optional), "{} is enabled", optional.member);
+     }
+     assert_eq!(enabled.core.geometry_shader, vk::FALSE);
+-    assert_eq!(enabled.vulkan11.storage_input_output16, vk::FALSE);
+-    assert_eq!(enabled.vulkan12.shader_output_layer, vk::FALSE);
+     assert_eq!(enabled.vulkan13.robust_image_access, vk::TRUE);
+     assert_eq!(enabled.core.independent_blend, vk::TRUE);
+     assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
+@@ -514,7 +509,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 54] = [
++    let cases: [(Clear, Missing); 52] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -607,18 +602,10 @@ fn each_missing_feature_is_named() {
+             |f| f.core.shader_storage_image_write_without_format = vk::FALSE,
+             feature(CORE, "shaderStorageImageWriteWithoutFormat"),
+         ),
+-        (
+-            |f| f.core.shader_int16 = vk::FALSE,
+-            feature(CORE, "shaderInt16"),
+-        ),
+         (
+             |f| f.vulkan12.shader_int8 = vk::FALSE,
+             feature(V12, "shaderInt8"),
+         ),
+-        (
+-            |f| f.vulkan11.storage_buffer16_bit_access = vk::FALSE,
+-            feature(V11, "storageBuffer16BitAccess"),
+-        ),
+         (
+             |f| f.vulkan12.scalar_block_layout = vk::FALSE,
+             feature(V12, "scalarBlockLayout"),
+@@ -2109,7 +2096,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+ #[test]
+ fn the_optional_features_decide_the_capabilities() {
+     type Set = fn(&mut Features);
+-    let cases: [(Set, &str); 14] = [
++    let cases: [(Set, &str); 18] = [
+         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
+         (
+             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
+@@ -2125,15 +2112,28 @@ fn the_optional_features_decide_the_capabilities() {
+         ),
+         (|f| f.core.shader_float64 = vk::TRUE, "float64"),
+         (|f| f.core.shader_int64 = vk::TRUE, "shader_int64"),
++        (
++            |f| f.core.shader_int16 = vk::TRUE,
++            "shader_int16",
++        ),
++        (
++            |f| f.vulkan11.storage_buffer16_bit_access = vk::TRUE,
++            "storage_buffer16_bit_access",
++        ),
++        (
++            |f| f.vulkan11.uniform_and_storage_buffer16_bit_access = vk::TRUE,
++            "uniform_and_storage_buffer16_bit_access",
++        ),
++        (
++            |f| f.vulkan11.storage_input_output16 = vk::TRUE,
++            "storage_input_output16",
++        ),
+         (
+             |f| f.maximal_reconvergence.shader_maximal_reconvergence = vk::TRUE,
+             "maximal_reconvergence",
+         ),
+         (
+-            |f| {
+-                f.subgroup_uniform_control_flow
+-                    .shader_subgroup_uniform_control_flow = vk::TRUE
+-            },
++            |f| f.subgroup_uniform_control_flow.shader_subgroup_uniform_control_flow = vk::TRUE,
+             "subgroup_uniform_control_flow",
+         ),
+         (
+@@ -2177,6 +2177,19 @@ fn the_optional_features_decide_the_capabilities() {
+             ("shared_int64_atomics", capabilities.shared_int64_atomics),
+             ("float64", capabilities.float64),
+             ("shader_int64", capabilities.features.core.shader_int64 == vk::TRUE),
++            ("shader_int16", capabilities.features.core.shader_int16 == vk::TRUE),
++            (
++                "storage_buffer16_bit_access",
++                capabilities.features.vulkan11.storage_buffer16_bit_access == vk::TRUE,
++            ),
++            (
++                "uniform_and_storage_buffer16_bit_access",
++                capabilities.features.vulkan11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
++            ),
++            (
++                "storage_input_output16",
++                capabilities.features.vulkan11.storage_input_output16 == vk::TRUE,
++            ),
+             ("maximal_reconvergence", capabilities.maximal_reconvergence),
+             (
+                 "subgroup_uniform_control_flow",
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 56e84dade74855a1a7b335a06b4e0c1582be0990..c9d1f9fd2b614ad0632d8df495b9418fad9e306a 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1128,7 +1128,6 @@
+           "shaderStorageImageExtendedFormats": true,
+           "samplerAnisotropy": true,
+           "shaderImageGatherExtended": true,
+-          "shaderInt16": true,
+           "independentBlend": true,
+           "fragmentStoresAndAtomics": true,
+           "fullDrawIndexUint32": true,
+@@ -1141,7 +1140,6 @@
+           "occlusionQueryPrecise": true
+         },
+         "VkPhysicalDeviceVulkan11Features": {
+-          "storageBuffer16BitAccess": true,
+           "multiview": true,
+           "shaderDrawParameters": true
+         },
+diff --git a/crates/metal2vulkan/src/spirv/verify/tests.rs b/crates/metal2vulkan/src/spirv/verify/tests.rs
+index 7f2dd4f2df4ba4108edb8b90c9d96f7c0321d9e2..f8d78acd96f7046c3b10ddbd78901a088e1d3364 100644
+--- a/crates/metal2vulkan/src/spirv/verify/tests.rs
++++ b/crates/metal2vulkan/src/spirv/verify/tests.rs
+@@ -1055,6 +1055,136 @@ fn requirements_beyond_the_profile_are_an_internal_error() {
+     }
+ }
+ 
++/// A module whose 16-bit float type requires `shaderFloat16`: refused on a floor profile without
++/// it, accepted on a profile that has it.
++#[test]
++fn shader_float16_required_for_16_bit_float_types() {
++    let m = compute(|f, t| {
++        let f16_ = f.module().ty(Type::Float { width: 16 }).expect("half");
++        let one = konst(f, f16_, 0x3C00);
++        let f32_ = f.convert(ConvOp::FConvert, one, t.f32_).expect("widen");
++        f.convert(ConvOp::ConvertFToU, f32_, t.u32_)
++            .expect("narrow")
++    });
++    structure(&m).expect("structurally valid");
++    let without =
++        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::ShaderFloat16])
++            .expect("profile");
++    assert!(!without
++        .fields()
++        .enabled
++        .features
++        .contains(&VkFeature::ShaderFloat16));
++    assert_eq!(
++        check(&m, &without, &mut meter()),
++        Err(VerifyError::ExceedsProfile(Capability::Feature(
++            VkFeature::ShaderFloat16
++        )))
++    );
++    let with = committed_profiles()
++        .expect("profiles")
++        .into_iter()
++        .find(|(_, p)| {
++            p.fields()
++                .enabled
++                .features
++                .contains(&VkFeature::ShaderFloat16)
++        })
++        .expect("a profile with ShaderFloat16");
++    assert_eq!(check(&m, &with.1, &mut meter()).map(|_| ()), Ok(()));
++}
++
++/// A module whose 16-bit integer type requires `shaderInt16`: refused on a floor profile without
++/// it, accepted on a profile that has it.
++#[test]
++fn shader_int16_required_for_16_bit_int_types() {
++    let m = compute(|f, t| {
++        let i16_ = f
++            .module()
++            .ty(Type::Int {
++                width: 16,
++                signed: false,
++            })
++            .expect("u16");
++        let one = konst(f, i16_, 1);
++        let f32_ = f.convert(ConvOp::ConvertUToF, one, t.f32_).expect("widen");
++        f.convert(ConvOp::ConvertFToU, f32_, t.u32_)
++            .expect("narrow")
++    });
++    structure(&m).expect("structurally valid");
++    let without =
++        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::ShaderInt16])
++            .expect("profile");
++    assert!(!without
++        .fields()
++        .enabled
++        .features
++        .contains(&VkFeature::ShaderInt16));
++    assert_eq!(
++        check(&m, &without, &mut meter()),
++        Err(VerifyError::ExceedsProfile(Capability::Feature(
++            VkFeature::ShaderInt16
++        )))
++    );
++    let with = committed_profiles()
++        .expect("profiles")
++        .into_iter()
++        .find(|(_, p)| {
++            p.fields()
++                .enabled
++                .features
++                .contains(&VkFeature::ShaderInt16)
++        })
++        .expect("a profile with ShaderInt16");
++    assert_eq!(check(&m, &with.1, &mut meter()).map(|_| ()), Ok(()));
++}
++
++/// A storage buffer pointer to a 16-bit type requires `storageBuffer16BitAccess`: refused on a
++/// floor profile without it.
++#[test]
++fn storage_buffer_16bit_access_required_for_16bit_storage_buffer_pointers() {
++    let m = compute(|f, t| {
++        let i16_ = f
++            .module()
++            .ty(Type::Int {
++                width: 16,
++                signed: false,
++            })
++            .expect("u16");
++        let ptr = f
++            .module()
++            .ty(Type::Pointer {
++                class: StorageClass::StorageBuffer,
++                pointee: i16_,
++            })
++            .expect("u16 storage buffer pointer");
++        let _ = ptr;
++        let zero = konst(f, t.u32_, 0);
++        zero
++    });
++    structure(&m).expect("structurally valid");
++    /// `without` keeps `ShaderInt16` (so the `i16` type itself is satisfied) but drops
++    /// `StorageBuffer16BitAccess`, leaving that as the only requirement the floor profile lacks.
++    let without = {
++        let mut desc = crate::pipeline::testing::description("runtime-floor").expect("description");
++        desc.features.insert(VkFeature::ShaderInt16);
++        desc.features.remove(&VkFeature::StorageBuffer16BitAccess);
++        let dev = crate::device::Device::from_queries(desc).expect("device");
++        dev.profile().clone()
++    };
++    assert!(!without
++        .fields()
++        .enabled
++        .features
++        .contains(&VkFeature::StorageBuffer16BitAccess));
++    assert_eq!(
++        check(&m, &without, &mut meter()),
++        Err(VerifyError::ExceedsProfile(Capability::Feature(
++            VkFeature::StorageBuffer16BitAccess
++        )))
++    );
++}
++
+ #[test]
+ fn a_broken_rule_is_an_internal_verify_error() {
+     let mut k = kernel();

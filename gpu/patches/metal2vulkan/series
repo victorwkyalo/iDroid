@@ -48,3 +48,4 @@ A-declared-heap-that-no-command-reaches-by-address-i.patch
 metal2vulkan-runtime-make-shaderInt64-and-sampleRate.patch
 metal2vulkan-allow-BufferDeviceAddress-without-Shade.patch
 metal2vulkan-runtime-lower-workgroup-floor-to-512-an.patch
+metal2vulkan-air-expose-InternalError-detail-in-Debu.patch

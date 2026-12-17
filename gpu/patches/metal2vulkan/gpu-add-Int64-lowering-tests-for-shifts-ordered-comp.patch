@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Thu, 17 Dec 2026 18:53:46 +0300
+Subject: [PATCH] gpu: add Int64 lowering tests for shifts, ordered comparison,
+ bitcast
+
+Restore the five spirv::int64 tests that were dropped from the working
+tree before the Int64 fix landed, written against the current shift,
+ordered comparison and v2i32->i64 bitcast lowering:
+
+- shift_left_logical_s_ge_32_uses_s32_for_hi: hi = alo << (s - 32)
+- shift_right_logical_s_ge_32_uses_s32_for_lo: lo = alo >> (s - 32)
+- shift_right_arithmetic_s_ge_32_uses_sign_s32_for_lo: lo = sign >> (s - 32)
+- ordered_comparison_uses_unsigned_low_word_ops: low tie-break is unsigned
+- bitcast_v2i32_to_i64: vector elements become lo/hi words
+
+Keep phi_node_on_i64, access_chain_narrows_i64_index and
+bitcast_i64_to_v2u32_and_back intact.
+
+Verified with cargo test -p metal2vulkan -- int64 --test-threads=1
+(25 passed), cargo check --all-features and cargo clippy --all-features.
+
+Signed-off-by: Victor Kyalo <victorwkyalo@gmail.com>
+---
+ crates/metal2vulkan/src/spirv/int64.rs | 201 +++++++++++++++++++++++++
+ 1 file changed, 201 insertions(+)
+
+diff --git a/crates/metal2vulkan/src/spirv/int64.rs b/crates/metal2vulkan/src/spirv/int64.rs
+index 80af6c743bfffde297d39cbd1d9fe73fe608393c..13fee8a67abcb58ffe45dfe0b48742fe663b132f 100644
+--- a/crates/metal2vulkan/src/spirv/int64.rs
++++ b/crates/metal2vulkan/src/spirv/int64.rs
+@@ -2283,4 +2283,205 @@ mod tests {
+         let mut module = b.finalize().expect("finalize");
+         lower_and_verify(&mut module);
+     }
++
++    #[test]
++    fn shift_left_logical_s_ge_32_uses_s32_for_hi() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let r = f.binary(BinOp::ShiftLeftLogical, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        // s = blo & 63; s_sub_32 = s - 32; s32 = alo << s_sub_32 feeds hi when s >= 32.
++        let sll = insts
++            .iter()
++            .filter(|n| {
++                matches!(
++                    &n.inst,
++                    Inst::Binary {
++                        op: BinOp::ShiftLeftLogical,
++                        ..
++                    }
++                )
++            })
++            .count();
++        assert_eq!(
++            sll, 3,
++            "expected 3 ShiftLeftLogical: lo_s = alo<<s, hi_s = ahi<<s, s32 = alo<<(s-32)"
++        );
++        let sub = insts
++            .iter()
++            .filter(|n| {
++                matches!(
++                    &n.inst,
++                    Inst::Binary {
++                        op: BinOp::ISub,
++                        ..
++                    }
++                )
++            })
++            .count();
++        assert!(sub >= 1, "expected ISub(s, 32) for s-32, got {sub}");
++    }
++
++    #[test]
++    fn shift_right_logical_s_ge_32_uses_s32_for_lo() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let r = f.binary(BinOp::ShiftRightLogical, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        // s = blo & 63; s_sub_32 = s - 32; s32 = alo >> s_sub_32 feeds lo when s >= 32.
++        let srl = insts
++            .iter()
++            .filter(|n| {
++                matches!(
++                    &n.inst,
++                    Inst::Binary {
++                        op: BinOp::ShiftRightLogical,
++                        ..
++                    }
++                )
++            })
++            .count();
++        assert_eq!(
++            srl, 3,
++            "expected 3 ShiftRightLogical: lo_s = alo>>s, hi_s = ahi>>s, s32 = alo>>(s-32)"
++        );
++        let sub = insts
++            .iter()
++            .filter(|n| {
++                matches!(
++                    &n.inst,
++                    Inst::Binary {
++                        op: BinOp::ISub,
++                        ..
++                    }
++                )
++            })
++            .count();
++        assert!(sub >= 1, "expected ISub(s, 32) for s-32, got {sub}");
++    }
++
++    #[test]
++    fn shift_right_arithmetic_s_ge_32_uses_sign_s32_for_lo() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let r = f.binary(BinOp::ShiftRightArithmetic, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        // sign = ahi >> 31; s_sub_32 = s - 32; sign_s32 = sign >> s_sub_32 feeds lo when s >= 32.
++        let sra = insts
++            .iter()
++            .filter(|n| {
++                matches!(
++                    &n.inst,
++                    Inst::Binary {
++                        op: BinOp::ShiftRightArithmetic,
++                        ..
++                    }
++                )
++            })
++            .count();
++        assert_eq!(
++            sra, 5,
++            "expected 5 ShiftRightArithmetic: fill, lo_s, hi_s, s32, sign_s32=sign>>(s-32)"
++        );
++        let sll = insts
++            .iter()
++            .filter(|n| {
++                matches!(
++                    &n.inst,
++                    Inst::Binary {
++                        op: BinOp::ShiftLeftLogical,
++                        ..
++                    }
++                )
++            })
++            .count();
++        assert_eq!(
++            sll, 1,
++            "expected 1 ShiftLeftLogical: ahi<<(32-s), got {sll}"
++        );
++    }
++
++    #[test]
++    fn ordered_comparison_uses_unsigned_low_word_ops() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let r = f.binary(BinOp::SLessThan, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        // High word compares signed (SLessThan), low word breaks the tie unsigned (ULessThan).
++        let has_slt = insts.iter().any(|n| {
++            matches!(
++                &n.inst,
++                Inst::Binary {
++                    op: BinOp::SLessThan,
++                    ..
++                }
++            )
++        });
++        let has_ult = insts.iter().any(|n| {
++            matches!(
++                &n.inst,
++                Inst::Binary {
++                    op: BinOp::ULessThan,
++                    ..
++                }
++            )
++        });
++        assert!(has_slt, "expected signed high-word comparison SLessThan");
++        assert!(has_ult, "expected unsigned low-word tie-break ULessThan");
++    }
++
++    #[test]
++    fn bitcast_v2i32_to_i64() {
++        let mut b = ModuleBuilder::new();
++        let void = b.ty(Type::Void).expect("void");
++        let i32 = b
++            .ty(Type::Int {
++                width: 32,
++                signed: true,
++            })
++            .expect("i32");
++        let i64 = b
++            .ty(Type::Int {
++                width: 64,
++                signed: true,
++            })
++            .expect("i64");
++        let v2i32 = b.ty(Type::Vector { elem: i32, len: 2 }).expect("v2i32");
++        let mut f = b.function(void).expect("function");
++        let v_a = f.local_var(v2i32, None).expect("local a");
++        let p_a = f.var_ptr(v_a).expect("ptr a");
++        let a = f.load(p_a, MemAccess::default()).expect("load v2i32");
++        let cast = f
++            .convert(crate::spirv::ir::ConvOp::Bitcast, a, i64)
++            .expect("bitcast");
++        let _ = cast;
++        f.ret(None).expect("ret");
++        let main = f.finish().expect("finish");
++        b.entry(
++            ExecModel::GLCompute,
++            main,
++            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
++        )
++        .expect("entry");
++        let mut module = b.finalize().expect("finalize");
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        // lo = extract element 0, hi = extract element 1.
++        let extract_count = insts
++            .iter()
++            .filter(|n| matches!(&n.inst, Inst::CompositeExtract { .. }))
++            .count();
++        assert_eq!(
++            extract_count, 2,
++            "expected 2 CompositeExtracts (lo and hi words), got {extract_count}"
++        );
++    }
+ }

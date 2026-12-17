@@ -52,3 +52,4 @@ metal2vulkan-air-expose-InternalError-detail-in-Debu.patch
 gpu-move-16-bit-features-to-optional-floor-add-verif.patch
 gpu-emulate-Int64-with-32-bit-pairs-when-ShaderInt64.patch
 gpu-fix-Int64-shifts-bitcast-phi-ResultOrigin-and-ad.patch
+gpu-add-Int64-lowering-tests-for-shifts-ordered-comp.patch

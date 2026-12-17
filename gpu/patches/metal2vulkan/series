@@ -50,3 +50,4 @@ metal2vulkan-allow-BufferDeviceAddress-without-Shade.patch
 metal2vulkan-runtime-lower-workgroup-floor-to-512-an.patch
 metal2vulkan-air-expose-InternalError-detail-in-Debu.patch
 gpu-move-16-bit-features-to-optional-floor-add-verif.patch
+gpu-emulate-Int64-with-32-bit-pairs-when-ShaderInt64.patch

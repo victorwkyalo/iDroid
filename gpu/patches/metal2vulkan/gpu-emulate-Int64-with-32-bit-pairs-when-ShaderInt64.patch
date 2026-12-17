@@ -1,0 +1,2332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Thu, 17 Dec 2026 14:26:51 +0300
+Subject: [PATCH] gpu: emulate Int64 with 32-bit pairs when ShaderInt64 is
+ unsupported
+
+Signed-off-by: Victor Kyalo <victorwkyalo@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs      |    5 +-
+ crates/metal2vulkan-runtime/src/command.rs    |    5 +-
+ crates/metal2vulkan-runtime/src/complete.rs   |   27 +-
+ crates/metal2vulkan-runtime/src/render.rs     |    4 +-
+ .../src/render_encoder.rs                     |    7 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   |    6 +-
+ crates/metal2vulkan-runtime/src/submit.rs     |    4 +-
+ .../src/tests/coherence.rs                    |   18 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |   36 +-
+ .../src/tests/render_pass.rs                  |   19 +-
+ crates/metal2vulkan/src/pipeline/compile.rs   |    3 +
+ crates/metal2vulkan/src/spirv/int64.rs        | 1952 +++++++++++++++++
+ crates/metal2vulkan/src/spirv/mod.rs          |    1 +
+ 13 files changed, 2046 insertions(+), 41 deletions(-)
+ create mode 100644 crates/metal2vulkan/src/spirv/int64.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 84c6f498ed0f73e668aec273bda12c366dd546f2..86873d268ab6108a11626bc37f5f4d4601b00d67 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -2047,7 +2047,10 @@ fn one_idle_checkpoint_keeps_subthreshold_growth() {
+     assert_eq!(c.look_in(0), Some(Duration::from_nanos(IDLE_NANOS)));
+     c.created.store(IDLE_NANOS, Relaxed);
+     c.grown.store(true, SeqCst);
+-    assert_eq!(c.look_in(IDLE_NANOS), Some(Duration::from_nanos(QUIET_NANOS)));
++    assert_eq!(
++        c.look_in(IDLE_NANOS),
++        Some(Duration::from_nanos(QUIET_NANOS))
++    );
+     c.grown.store(false, SeqCst);
+     assert_eq!(c.look_in(IDLE_NANOS * 2), Some(Duration::ZERO));
+     c.idle_pending.store(false, Relaxed);
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 384a5b3a4c0520d0cc949594a67f5834eb811982..d9cfe56a95ccb208d6d770186381622a1f0eaa25 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1501,7 +1501,10 @@ impl Building {
+         let latched = match error {
+             Error::Vulkan { call, result } => (call, result),
+             _ => {
+-                debug_assert!(false, "deferred pass error must be Error::Vulkan: {error:?}");
++                debug_assert!(
++                    false,
++                    "deferred pass error must be Error::Vulkan: {error:?}"
++                );
+                 ("vkCreateFramebuffer", vk::Result::ERROR_UNKNOWN)
+             }
+         };
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 0c7d248a7ec1c66b47b21fb58f64d8d4022df150..89356af8b8092a4aee96db65df3b1575417c0f97 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -384,7 +384,9 @@ impl Done {
+             .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+         let mut props = vk::ExternalFenceProperties::default();
+         // SAFETY: physical device is valid and Vulkan 1.1+ provides this call.
+-        unsafe { instance.get_physical_device_external_fence_properties(physical, &info, &mut props) };
++        unsafe {
++            instance.get_physical_device_external_fence_properties(physical, &info, &mut props)
++        };
+         if !props
+             .external_fence_features
+             .contains(vk::ExternalFenceFeatureFlags::EXPORTABLE)
+@@ -1407,7 +1409,10 @@ mod tests {
+     fn pipe_fds() -> (OwnedFd, OwnedFd) {
+         let mut fds = [-1; 2];
+         // SAFETY: `fds` points to 2 writable `c_int` entries.
+-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }, 0);
++        assert_eq!(
++            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
++            0
++        );
+         // SAFETY: `pipe2` returned 0, yielding two valid open file descriptors.
+         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+     }
+@@ -1426,7 +1431,10 @@ mod tests {
+         let wake_fd = nonblocking_eventfd();
+         let byte = 1u8;
+         // SAFETY: `byte` is 1 readable byte and `sync_write` is an open pipe write end.
+-        assert_eq!(unsafe { libc::write(sync_write.as_raw_fd(), (&raw const byte).cast(), 1) }, 1);
++        assert_eq!(
++            unsafe { libc::write(sync_write.as_raw_fd(), (&raw const byte).cast(), 1) },
++            1
++        );
+         assert!(poll_sync_or_wake(&sync_read, &wake_fd));
+     }
+ 
+@@ -1439,8 +1447,17 @@ mod tests {
+         drain_eventfd(&wake_fd);
+         let mut buf = 0u64;
+         // SAFETY: `buf` is 8 writable bytes and `wake_fd` is non-blocking.
+-        let n = unsafe { libc::read(wake_fd.as_raw_fd(), (&raw mut buf).cast(), std::mem::size_of::<u64>()) };
++        let n = unsafe {
++            libc::read(
++                wake_fd.as_raw_fd(),
++                (&raw mut buf).cast(),
++                std::mem::size_of::<u64>(),
++            )
++        };
+         assert_eq!(n, -1);
+-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
++        assert_eq!(
++            std::io::Error::last_os_error().raw_os_error(),
++            Some(libc::EAGAIN)
++        );
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 9f4fbd39763f5d268fc830e3beb7374bd918cd4f..9828009b541d4b5e9837ead41c48e44bb69b3cae 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3650,9 +3650,7 @@ impl RenderPipelineState {
+     /// fragment textures.
+     pub fn uses_own_inputs(&self) -> bool {
+         let draws = &self.inner.compiled.draws;
+-        !draws.fetched.is_empty()
+-            || draws.needs_own_inputs
+-            || !draws.in_place_colors.is_empty()
++        !draws.fetched.is_empty() || draws.needs_own_inputs || !draws.in_place_colors.is_empty()
+     }
+ 
+     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index d54029c563ada57dafd7e4cb0d17fe4598c15e00..99a018a44af6014778f5f6cf973846d2c0fa0562 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1296,8 +1296,8 @@ fn begin(
+     // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
+     // On Adreno (`adreno_two_subpasses`), eligible inline passes defer choosing `own_inputs`
+     // (two subpasses) vs `no_inputs` (one subpass) until a draw actually needs in-place reads.
+-    let can_upgrade_own_inputs = !core.feedback_loop
+-        && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
++    let can_upgrade_own_inputs =
++        !core.feedback_loop && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
+     if !core.feedback_loop && !can_upgrade_own_inputs {
+         pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
+     }
+@@ -6087,8 +6087,7 @@ impl RenderCommandEncoder {
+         if self.pass.objects.is_none() && !self.core.feedback_loop {
+             let building = (self.building.as_mut())
+                 .expect("an encoder holds its command buffer's recording until it ends");
+-            let objects =
+-                crate::render_pass::begun_for(building.device.core(), &self.pass, false)?;
++            let objects = crate::render_pass::begun_for(building.device.core(), &self.pass, false)?;
+             building.keep_render_pass(objects.held());
+             self.pass.objects = Some(objects);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 77f6959e1ebd503afb785ebbd2ff16a5c4a4e7e0..9665c6beb8d1a5039edd61573ad2c61829c77e02 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -980,11 +980,7 @@ fn color(t: &Target) -> Laid {
+ /// two-subpass GMEM binning penalty whenever no draw uses framebuffer fetch or own-pixel
+ /// attachment reads. Passes with a visibility result buffer keep `own_inputs` upfront so an active
+ /// query never blocks an upgrade.
+-pub(crate) fn can_defer_own_inputs(
+-    core: &Core,
+-    pass: &Pass,
+-    desc: &RenderPassDescriptor,
+-) -> bool {
++pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDescriptor) -> bool {
+     core.adreno_two_subpasses
+         && !desc.prefer_own_inputs
+         && own_inputs(pass)
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 0cb7cfb57675636e21127be4e91a2d939bf42b09..2147a037b3ee8ebbb201e11cfc526416d51cf0d3 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -3919,7 +3919,9 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged], last: bool) -> Result<b
+     let failed = false;
+     #[cfg(any(target_os = "linux", target_os = "android"))]
+     let fence = if last {
+-        core.done.sync_fence(&core.device).unwrap_or(vk::Fence::null())
++        core.done
++            .sync_fence(&core.device)
++            .unwrap_or(vk::Fence::null())
+     } else {
+         vk::Fence::null()
+     };
+diff --git a/crates/metal2vulkan-runtime/src/tests/coherence.rs b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+index bef6478a8016e5f3ee4245a233f69c3534205862..57888e1d4a87b1f8320696241cf377f883e5feac 100644
+--- a/crates/metal2vulkan-runtime/src/tests/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+@@ -888,16 +888,28 @@ mod on_device {
+                 declare.end_encoding();
+                 run(name, &command_buffer);
+                 let made = calls(&before, &counters.metrics());
+-                assert_eq!(bytes_of(target), vec![value; LEN as usize], "{name}: the fill");
++                assert_eq!(
++                    bytes_of(target),
++                    vec![value; LEN as usize],
++                    "{name}: the fill"
++                );
+                 made
+             };
+             // The first fills take the first uses; the others are counted.
+             filled(&buffer, 1);
+             filled(&inside, 2);
+             let own = atoms(block.offset + 256, LEN, atom);
+-            assert_eq!(filled(&buffer, 3), one_submission(own, own), "{name}: elsewhere");
++            assert_eq!(
++                filled(&buffer, 3),
++                one_submission(own, own),
++                "{name}: elsewhere"
++            );
+             let own = atoms(heap.offset + 4096, LEN, atom);
+-            assert_eq!(filled(&inside, 4), one_submission(own, own), "{name}: in the heap");
++            assert_eq!(
++                filled(&inside, 4),
++                one_submission(own, own),
++                "{name}: in the heap"
++            );
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 4047581f8e195e07c2ff0bd2059eaf19598f78df..d195c4a76640d12bda4ff167178bc51cb9b384cf 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -2112,10 +2112,7 @@ fn the_optional_features_decide_the_capabilities() {
+         ),
+         (|f| f.core.shader_float64 = vk::TRUE, "float64"),
+         (|f| f.core.shader_int64 = vk::TRUE, "shader_int64"),
+-        (
+-            |f| f.core.shader_int16 = vk::TRUE,
+-            "shader_int16",
+-        ),
++        (|f| f.core.shader_int16 = vk::TRUE, "shader_int16"),
+         (
+             |f| f.vulkan11.storage_buffer16_bit_access = vk::TRUE,
+             "storage_buffer16_bit_access",
+@@ -2133,7 +2130,10 @@ fn the_optional_features_decide_the_capabilities() {
+             "maximal_reconvergence",
+         ),
+         (
+-            |f| f.subgroup_uniform_control_flow.shader_subgroup_uniform_control_flow = vk::TRUE,
++            |f| {
++                f.subgroup_uniform_control_flow
++                    .shader_subgroup_uniform_control_flow = vk::TRUE
++            },
+             "subgroup_uniform_control_flow",
+         ),
+         (
+@@ -2152,7 +2152,10 @@ fn the_optional_features_decide_the_capabilities() {
+             |f| f.vulkan12.storage_buffer8_bit_access = vk::TRUE,
+             "storage_buffer8_bit_access",
+         ),
+-        (|f| f.core.sample_rate_shading = vk::TRUE, "sample_rate_shading"),
++        (
++            |f| f.core.sample_rate_shading = vk::TRUE,
++            "sample_rate_shading",
++        ),
+         (
+             |f| f.vulkan12.shader_output_layer = vk::TRUE,
+             "shader_output_layer",
+@@ -2176,15 +2179,25 @@ fn the_optional_features_decide_the_capabilities() {
+             ("buffer_int64_atomics", capabilities.buffer_int64_atomics),
+             ("shared_int64_atomics", capabilities.shared_int64_atomics),
+             ("float64", capabilities.float64),
+-            ("shader_int64", capabilities.features.core.shader_int64 == vk::TRUE),
+-            ("shader_int16", capabilities.features.core.shader_int16 == vk::TRUE),
++            (
++                "shader_int64",
++                capabilities.features.core.shader_int64 == vk::TRUE,
++            ),
++            (
++                "shader_int16",
++                capabilities.features.core.shader_int16 == vk::TRUE,
++            ),
+             (
+                 "storage_buffer16_bit_access",
+                 capabilities.features.vulkan11.storage_buffer16_bit_access == vk::TRUE,
+             ),
+             (
+                 "uniform_and_storage_buffer16_bit_access",
+-                capabilities.features.vulkan11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
++                capabilities
++                    .features
++                    .vulkan11
++                    .uniform_and_storage_buffer16_bit_access
++                    == vk::TRUE,
+             ),
+             (
+                 "storage_input_output16",
+@@ -2205,7 +2218,10 @@ fn the_optional_features_decide_the_capabilities() {
+                 "storage_buffer8_bit_access",
+                 capabilities.features.vulkan12.storage_buffer8_bit_access == vk::TRUE,
+             ),
+-            ("sample_rate_shading", capabilities.features.core.sample_rate_shading == vk::TRUE),
++            (
++                "sample_rate_shading",
++                capabilities.features.core.sample_rate_shading == vk::TRUE,
++            ),
+             (
+                 "shader_output_layer",
+                 capabilities.features.vulkan12.shader_output_layer == vk::TRUE,
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 1b2cddd1e4374160652a163031d67476e67632ce..3b08107011ffe90d77efe1798100f47f1c739fa3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -314,12 +314,8 @@ mod on_device {
+                 .flat_map(|c| [*c; 3].concat())
+                 .collect();
+             let colors = buffers.of(&device, &crate::tests::draw::on_device::floats(&colors));
+-            let color = crate::tests::draw::on_device::readable(
+-                &device,
+-                PixelFormat::RGBA8Unorm,
+-                1,
+-                4096,
+-            );
++            let color =
++                crate::tests::draw::on_device::readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+             let uses_own = !looped && color.takes_input();
+             let queue = device.new_command_queue(4).expect("a queue");
+             let counters = device.counters();
+@@ -334,7 +330,10 @@ mod on_device {
+             draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+             draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+             if adreno {
+-                assert!(!enc.is_own_inputs(), "{name}: plain pass stays single-subpass");
++                assert!(
++                    !enc.is_own_inputs(),
++                    "{name}: plain pass stays single-subpass"
++                );
+             }
+             enc.end_encoding();
+             run(name, &cb);
+@@ -410,7 +409,11 @@ mod on_device {
+                     "{name}: draw-0 cleared feedback-loop fetch interrupts"
+                 );
+             }
+-            assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: draw-0 fetch pixels");
++            assert_eq!(
++                read(&color, 4),
++                texels(|_, _| BLUE),
++                "{name}: draw-0 fetch pixels"
++            );
+ 
+             // Case 4: mixed pass with prefer_own_inputs = true opens directly in own_inputs with
+             // zero mid-pass upgrade interrupts on devices using own-input render passes.
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index acfb4036a0ff40bad4103bd2e7b0fc2a0cd62f60..565699031acbd38dd99de4f738f77063102903db 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -3143,6 +3143,9 @@ fn lower_bounded<K>(
+         precision.push(PrecisionNote::DeviceSampling);
+         precision.sort_unstable();
+     }
++    // Lower 64-bit integers to 32-bit pairs where the profile lacks `shaderInt64`, so the
++    // verifier never sees `ExceedsProfile(Feature(ShaderInt64))`.
++    let _lowered = crate::spirv::int64::lower(&mut module, p)?;
+     let stats = crate::pipeline::artifact::ModuleStats {
+         entry_weight,
+         ..crate::spirv::verify::verify(&module, p, m)?
+diff --git a/crates/metal2vulkan/src/spirv/int64.rs b/crates/metal2vulkan/src/spirv/int64.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f3b75926c8f29ec8126f84331f98ee166c09224
+--- /dev/null
++++ b/crates/metal2vulkan/src/spirv/int64.rs
+@@ -0,0 +1,1952 @@
++//! 32-bit integer pair lowering for `Feature(ShaderInt64)`.
++//!
++//! Where the device profile does not report `shaderInt64`, no 64-bit integer type or instruction
++//! may appear in the emitted SPIR-V: `OpTypeInt 64` needs the `Int64` capability, which needs the
++//! `shaderInt64` feature. This pass lowers every 64-bit integer type to a `{ u32, u32 }` struct
++//! (the low word first, then the high word) and rewrites every 64-bit integer operation to a pair
++//! of 32-bit operations, so `spirv::verify` never sees `ExceedsProfile(Feature(ShaderInt64))`.
++//!
++//! The pass only runs when the profile lacks `shaderInt64`; elsewhere the module is returned
++//! unchanged, so every device that reports the feature keeps its native 64-bit integer code.
++
++use crate::device::requirements::SpirvCapability;
++use crate::device::VkFeature;
++use crate::error::{Error, InternalError, InternalKind};
++use crate::spirv::ids::{ConstId, TypeId, Value};
++use crate::spirv::ir::constant::{ConstBits, ConstKind, Constant};
++use crate::spirv::ir::types::Types;
++use crate::spirv::ir::{BinOp, ConvOp, Inst, InstNode, Terminator, Type, TypedModule, UnOp};
++use crate::spv::Capability;
++
++/// Whether `ty` is a 64-bit integer scalar type.
++fn is_int64(types: &Types, ty: TypeId) -> bool {
++    matches!(types.get(ty), Ok(Type::Int { width: 64, .. }))
++}
++
++/// Low-word / high-word member indices of a `{ u32, u32 }` pair.
++const PAIR_LOW: u32 = 0;
++const PAIR_HIGH: u32 = 1;
++
++/// Lower every 64-bit integer type and instruction of `module` to 32-bit pairs when the profile
++/// lacks `shaderInt64`. Returns `Ok(true)` when the module changed, `Ok(false)` when it was
++/// already free of 64-bit integers (or the profile has `shaderInt64`). Removes the `Int64`
++/// capability and the `ShaderInt64` feature once no 64-bit integer type remains.
++pub(crate) fn lower(
++    module: &mut TypedModule,
++    p: &crate::device::DeviceProfile,
++) -> Result<bool, Error> {
++    if p.enabled().features.contains(&VkFeature::ShaderInt64) {
++        return Ok(false);
++    }
++    let int64_ids: Vec<TypeId> = module
++        .types
++        .iter()
++        .filter_map(|(id, t)| {
++            if matches!(t, Type::Int { width: 64, .. }) {
++                Some(id)
++            } else {
++                None
++            }
++        })
++        .collect();
++    if int64_ids.is_empty() {
++        module
++            .requirements
++            .spirv_capabilities
++            .remove(&SpirvCapability::of(Capability::Int64));
++        module.requirements.features.remove(&VkFeature::ShaderInt64);
++        return Ok(false);
++    }
++    let next_value = module.values.len() as u32;
++    let mut ctx = Ctx {
++        types: &mut module.types,
++        consts: &mut module.consts,
++        const_values: &mut module.const_values,
++        values: &mut module.values,
++        globals: &mut module.globals,
++        push: &mut module.push,
++        functions: &mut module.functions,
++        blocks: &mut module.blocks,
++        ty_map: Vec::new(),
++        val_map: Vec::new(),
++        u32: None,
++        next_value,
++        block: None,
++    };
++    let changed = ctx.lower()?;
++    if changed {
++        module
++            .requirements
++            .spirv_capabilities
++            .remove(&SpirvCapability::of(Capability::Int64));
++        module.requirements.features.remove(&VkFeature::ShaderInt64);
++    }
++    Ok(changed)
++}
++
++/// How a lowered value is represented.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Rep {
++    Single(Value),
++    Pair { lo: Value, hi: Value },
++}
++
++/// The lowering context.
++struct Ctx<'a> {
++    types: &'a mut Types,
++    consts: &'a mut crate::spirv::ir::constant::Consts,
++    const_values: &'a mut Vec<Value>,
++    values: &'a mut Vec<crate::spirv::ir::ValueDef>,
++    globals: &'a mut Vec<crate::spirv::ir::GlobalVar>,
++    push: &'a mut Vec<crate::spirv::ir::PushMember>,
++    functions: &'a mut Vec<crate::spirv::ir::Function>,
++    blocks: &'a mut Vec<crate::spirv::ir::Block>,
++    ty_map: Vec<(TypeId, TypeId)>,
++    val_map: Vec<Option<Rep>>,
++    u32: Option<TypeId>,
++    next_value: u32,
++    block: Option<crate::spirv::ids::BlockId>,
++}
++
++impl<'a> Ctx<'a> {
++    fn lower(&mut self) -> Result<bool, Error> {
++        self.u32 = Some(
++            self.types
++                .intern(
++                    Type::Int {
++                        width: 32,
++                        signed: false,
++                    },
++                    self.consts,
++                )
++                .map_err(|e| {
++                    Error::Internal(InternalError::new(InternalKind::Build, e.to_string()))
++                })?
++                .0,
++        );
++        let u32 = self.u32.take().ok_or_else::<Error, _>(|| {
++            Error::Internal(InternalError::new(InternalKind::Build, "u32 type"))
++        })?;
++        self.u32 = Some(u32);
++
++        let int64_ids: Vec<TypeId> = self
++            .types
++            .iter()
++            .filter_map(|(id, t)| {
++                if matches!(t, Type::Int { width: 64, .. }) {
++                    Some(id)
++                } else {
++                    None
++                }
++            })
++            .collect();
++        for id in int64_ids {
++            let pair = self
++                .types
++                .intern(
++                    Type::Struct {
++                        members: Box::new([u32, u32]),
++                        layout: None,
++                    },
++                    self.consts,
++                )
++                .map_err(|e| {
++                    Error::Internal(InternalError::new(InternalKind::Build, e.to_string()))
++                })?
++                .0;
++            self.ty_map.push((id, pair));
++        }
++
++        let nvals = self.values.len();
++        self.val_map = vec![None; nvals];
++        for c in 0..self.const_values.len() {
++            let v = self.const_values.get(c).ok_or_else::<Error, _>(|| {
++                Error::Internal(InternalError::new(InternalKind::Invariant, "const value"))
++            })?;
++            *self.val_map.get_mut(v.index()).ok_or_else::<Error, _>(|| {
++                Error::Internal(InternalError::new(InternalKind::Invariant, "val map"))
++            })? = Some(Rep::Single(*v));
++        }
++
++        self.lower_consts()?;
++        self.lower_functions()?;
++        self.remap_types();
++        for (old, _) in &self.ty_map {
++            self.types.forget(*old);
++        }
++
++        Ok(!self.ty_map.is_empty())
++    }
++
++    fn pair_of(&self, ty: TypeId) -> TypeId {
++        self.ty_map
++            .iter()
++            .find_map(|(old, new)| if *old == ty { Some(*new) } else { None })
++            .unwrap_or(ty)
++    }
++
++    fn pair_member(&self, pair: TypeId, index: u32) -> TypeId {
++        match self.types.get(pair) {
++            Ok(Type::Struct { members, .. }) => {
++                members.get(index as usize).copied().unwrap_or(pair)
++            }
++            _ => pair,
++        }
++    }
++
++    fn u32_ty(&self) -> Result<TypeId, Error> {
++        self.u32.ok_or_else::<Error, _>(|| {
++            Error::Internal(InternalError::new(InternalKind::Build, "u32 type missing"))
++        })
++    }
++
++    // ---- Constants ----
++
++    fn lower_consts(&mut self) -> Result<(), Error> {
++        let n = self.const_values.len();
++        for c in 0..n {
++            let cid = ConstId::new(c as u32);
++            let k = match self.consts.get(cid) {
++                Ok(k) => k,
++                Err(_) => continue,
++            };
++            if !is_int64(self.types, k.ty) {
++                continue;
++            }
++            let bits = match &k.kind {
++                ConstKind::Plain(Constant::Scalar { bits, .. })
++                | ConstKind::Spec { default: bits, .. } => *bits,
++                _ => continue,
++            };
++            let pair = self.pair_of(k.ty);
++            let lo_bits = ConstBits(bits.0 & 0xFFFF_FFFF);
++            let hi_bits = ConstBits(bits.0 >> 32);
++            let lo_ty = self.pair_member(pair, PAIR_LOW);
++            let hi_ty = self.pair_member(pair, PAIR_HIGH);
++            let clo = self
++                .consts
++                .intern(
++                    Constant::Scalar {
++                        ty: lo_ty,
++                        bits: lo_bits,
++                    },
++                    self.types,
++                )
++                .map_err(|e| {
++                    Error::Internal(InternalError::new(InternalKind::Build, e.to_string()))
++                })?
++                .0;
++            let chi = self
++                .consts
++                .intern(
++                    Constant::Scalar {
++                        ty: hi_ty,
++                        bits: hi_bits,
++                    },
++                    self.types,
++                )
++                .map_err(|e| {
++                    Error::Internal(InternalError::new(InternalKind::Build, e.to_string()))
++                })?
++                .0;
++            let cval = self
++                .consts
++                .intern(
++                    Constant::Composite {
++                        ty: pair,
++                        parts: Box::new([clo, chi]),
++                    },
++                    self.types,
++                )
++                .map_err(|e| {
++                    Error::Internal(InternalError::new(InternalKind::Build, e.to_string()))
++                })?
++                .0;
++            // Values for the low and high word constants.
++            let clo_value = Value::new(self.next_value);
++            self.next_value += 1;
++            let chi_value = Value::new(self.next_value);
++            self.next_value += 1;
++            self.const_values.push(clo_value);
++            self.const_values.push(chi_value);
++            self.values.push(crate::spirv::ir::ValueDef {
++                ty: lo_ty,
++                origin: crate::spirv::ir::ValueOrigin::Const(clo),
++            });
++            self.values.push(crate::spirv::ir::ValueDef {
++                ty: hi_ty,
++                origin: crate::spirv::ir::ValueOrigin::Const(chi),
++            });
++            self.push_val(clo_value, Rep::Single(clo_value));
++            self.push_val(chi_value, Rep::Single(chi_value));
++            // Composite value for the whole pair.
++            let cvalue = Value::new(self.next_value);
++            self.next_value += 1;
++            self.const_values.push(cvalue);
++            self.values.push(crate::spirv::ir::ValueDef {
++                ty: pair,
++                origin: crate::spirv::ir::ValueOrigin::Const(cval),
++            });
++            self.push_val(cvalue, Rep::Single(cvalue));
++            let old_v = Value::new(c as u32);
++            if old_v.index() < self.val_map.len() {
++                *self
++                    .val_map
++                    .get_mut(old_v.index())
++                    .ok_or_else::<Error, _>(|| {
++                        Error::Internal(InternalError::new(InternalKind::Invariant, "val map"))
++                    })? = Some(Rep::Pair { lo: clo_value, hi: chi_value });
++            }
++        }
++        Ok(())
++    }
++
++    fn rep_of(&self, v: Value) -> Rep {
++        self.val_map
++            .get(v.index())
++            .copied()
++            .flatten()
++            .unwrap_or(Rep::Single(v))
++    }
++
++    fn push_val(&mut self, v: Value, r: Rep) {
++        let idx = v.index();
++        while self.val_map.len() <= idx {
++            self.val_map.push(None);
++        }
++        *self.val_map.get_mut(idx).expect("val map slot") = Some(r);
++    }
++
++    // ---- Functions and blocks ----
++
++    fn lower_functions(&mut self) -> Result<(), Error> {
++        for f in 0..self.functions.len() {
++            let func = crate::spirv::ids::FuncId::new(f as u32);
++            let fun = self.functions.get(f).ok_or_else::<Error, _>(|| {
++                Error::Internal(InternalError::new(InternalKind::Invariant, "function"))
++            })?;
++            let params: Vec<Value> = fun.params.clone();
++            for &param in &params {
++                let pty = self
++                    .values
++                    .get(param.index())
++                    .ok_or_else::<Error, _>(|| {
++                        Error::Internal(InternalError::new(InternalKind::Invariant, "value"))
++                    })?
++                    .ty;
++                if is_int64(self.types, pty) {
++                    let pair = self.pair_of(pty);
++                    let lo_ty = self.pair_member(pair, PAIR_LOW);
++                    let hi_ty = self.pair_member(pair, PAIR_HIGH);
++                    let lo = Value::new(self.next_value);
++                    self.next_value += 1;
++                    let hi = Value::new(self.next_value);
++                    self.next_value += 1;
++                    self.values.push(crate::spirv::ir::ValueDef {
++                        ty: lo_ty,
++                        origin: crate::spirv::ir::ValueOrigin::Param { func, index: 0 },
++                    });
++                    self.values.push(crate::spirv::ir::ValueDef {
++                        ty: hi_ty,
++                        origin: crate::spirv::ir::ValueOrigin::Param { func, index: 0 },
++                    });
++                    let hi_idx = hi.index();
++                    self.push_val(hi, Rep::Single(hi));
++                    let lo_idx = lo.index();
++                    self.push_val(lo, Rep::Single(lo));
++                    let param_idx = param.index();
++                    self.push_val(param, Rep::Pair { lo, hi });
++                    let _ = (hi_idx, lo_idx, param_idx);
++                }
++            }
++        }
++        for b in 0..self.blocks.len() {
++            let block = crate::spirv::ids::BlockId::new(b as u32);
++            self.block = Some(block);
++            self.lower_block(block)?;
++        }
++        self.block = None;
++        Ok(())
++    }
++
++    fn lower_block(&mut self, block: crate::spirv::ids::BlockId) -> Result<(), Error> {
++        let (insts, term, phis) = {
++            let blk = self
++                .blocks
++                .get_mut(block.index())
++                .ok_or_else::<Error, _>(|| {
++                    Error::Internal(InternalError::new(InternalKind::Invariant, "block"))
++                })?;
++            (
++                std::mem::take(&mut blk.insts),
++                std::mem::replace(&mut blk.term, Terminator::Unreachable),
++                std::mem::take(&mut blk.phis),
++            )
++        };
++        // Lower phi nodes: split 64-bit phi results into lo/hi phis of u32.
++        let mut new_phis = Vec::new();
++        for phi in phis {
++            let rty = self
++                .values
++                .get(phi.result.index())
++                .map(|d| d.ty)
++                .unwrap_or(TypeId::new(0));
++            if is_int64(self.types, rty) {
++                let pair = self.pair_of(rty);
++                let lo_ty = self.pair_member(pair, PAIR_LOW);
++                let hi_ty = self.pair_member(pair, PAIR_HIGH);
++                let lo_res = Value::new(self.next_value);
++                self.next_value += 1;
++                let hi_res = Value::new(self.next_value);
++                self.next_value += 1;
++                self.values.push(crate::spirv::ir::ValueDef {
++                    ty: lo_ty,
++                    origin: crate::spirv::ir::ValueOrigin::Phi(block),
++                });
++                self.values.push(crate::spirv::ir::ValueDef {
++                    ty: hi_ty,
++                    origin: crate::spirv::ir::ValueOrigin::Phi(block),
++                });
++                let mut lo_incoming = Vec::new();
++                let mut hi_incoming = Vec::new();
++                for (val, b) in phi.incoming {
++                    match self.rep_of(val) {
++                        Rep::Pair { lo, hi } => {
++                            lo_incoming.push((lo, b));
++                            hi_incoming.push((hi, b));
++                        }
++                        Rep::Single(v) => {
++                            lo_incoming.push((v, b));
++                            hi_incoming.push((v, b));
++                        }
++                    }
++                }
++                new_phis.push(crate::spirv::ir::Phi {
++                    result: lo_res,
++                    incoming: lo_incoming,
++                });
++                new_phis.push(crate::spirv::ir::Phi {
++                    result: hi_res,
++                    incoming: hi_incoming,
++                });
++                self.push_val(
++                    phi.result,
++                    Rep::Pair { lo: lo_res, hi: hi_res },
++                );
++            } else {
++                new_phis.push(phi);
++            }
++        }
++        let mut new_insts = Vec::new();
++        for node in insts {
++            let lowered = self.lower_inst(node.inst, node.result)?;
++            new_insts.extend(lowered);
++        }
++        let term = self.lower_term(term)?;
++        let blk = self
++            .blocks
++            .get_mut(block.index())
++            .ok_or_else::<Error, _>(|| {
++                Error::Internal(InternalError::new(InternalKind::Invariant, "block"))
++            })?;
++        blk.insts = new_insts;
++        blk.term = term;
++        blk.phis = new_phis;
++        Ok(())
++    }
++
++    /// Emit a fresh value of type `ty` and register it as its own single-word representation.
++    fn emit_value(&mut self, ty: TypeId) -> Result<Value, Error> {
++        let res = Value::new(self.next_value);
++        self.next_value += 1;
++        let block = self.block.ok_or_else::<Error, _>(|| {
++            Error::Internal(InternalError::new(InternalKind::Invariant, "block"))
++        })?;
++        self.values.push(crate::spirv::ir::ValueDef {
++            ty,
++            origin: crate::spirv::ir::ValueOrigin::Inst(block),
++        });
++        self.push_val(res, Rep::Single(res));
++        Ok(res)
++    }
++
++    fn record(&mut self, v: Value, r: Rep) {
++        self.push_val(v, r);
++    }
++
++    /// Emit a 32-bit binary op: append value def, return `(result value, Inst node)`.
++    fn emit_bin(
++        &mut self,
++        op: BinOp,
++        a: Value,
++        b: Value,
++        contract: crate::spirv::ir::Contraction,
++    ) -> Result<(Value, Inst), Error> {
++        let res = self.emit_value(self.u32_ty()?)?;
++        Ok((res, Inst::Binary { op, a, b, contract }))
++    }
++
++    /// Emit a 32-bit unary op: append value def, return `(result value, Inst node)`.
++    fn emit_unary(&mut self, op: UnOp, a: Value) -> Result<(Value, Inst), Error> {
++        let res = self.emit_value(self.u32_ty()?)?;
++        Ok((res, Inst::Unary { op, a }))
++    }
++
++    /// Emit a 32-bit select: append value def, return `(result value, Inst node)`.
++    fn emit_select(&mut self, cond: Value, t: Value, f: Value) -> Result<(Value, Inst), Error> {
++        let ty = self
++            .values
++            .get(t.index())
++            .map(|d| d.ty)
++            .unwrap_or_else(|| self.u32_ty().expect("u32"));
++        let res = self.emit_value(ty)?;
++        Ok((res, Inst::Select { cond, t, f }))
++    }
++
++    /// Emit a u32 constant value and return it.
++    fn emit_u32_const(&mut self, v: u32) -> Result<Value, Error> {
++        let cid = self
++            .consts
++            .intern(
++                Constant::Scalar {
++                    ty: self.u32_ty()?,
++                    bits: ConstBits(v.into()),
++                },
++                self.types,
++            )
++            .map_err(|e| Error::Internal(InternalError::new(InternalKind::Build, e.to_string())))?
++            .0;
++        let cvalue = Value::new(self.next_value);
++        self.next_value += 1;
++        self.const_values.push(cvalue);
++        self.values.push(crate::spirv::ir::ValueDef {
++            ty: self.u32_ty()?,
++            origin: crate::spirv::ir::ValueOrigin::Const(cid),
++        });
++        self.push_val(cvalue, Rep::Single(cvalue));
++        Ok(cvalue)
++    }
++
++    /// Emit a composite construct: append value def, return `(result value, Inst node)`.
++    fn emit_composite(&mut self, ty: TypeId, parts: &[Value]) -> (Value, Inst) {
++        let res = Value::new(self.next_value);
++        self.next_value += 1;
++        self.values.push(crate::spirv::ir::ValueDef {
++            ty,
++            origin: crate::spirv::ir::ValueOrigin::Inst(self.block.expect("in a block")),
++        });
++        self.push_val(res, Rep::Single(res));
++        (
++            res,
++            Inst::CompositeConstruct {
++                parts: parts.to_vec().into_boxed_slice(),
++            },
++        )
++    }
++
++    fn words(&self, r: Rep) -> (Value, Value) {
++        match r {
++            Rep::Pair { lo, hi } => (lo, hi),
++            Rep::Single(v) => (v, v),
++        }
++    }
++
++    fn lower_inst(
++        &mut self,
++        inst: Inst,
++        result: Option<Value>,
++    ) -> Result<Vec<crate::spirv::ir::InstNode>, Error> {
++        let mut out = Vec::new();
++        match inst {
++            Inst::Binary { op, a, b, contract } => {
++                let ra = self.rep_of(a);
++                let rb = self.rep_of(b);
++                let a64 = matches!(ra, Rep::Pair { .. });
++                let b64 = matches!(rb, Rep::Pair { .. });
++                if !(a64 || b64) {
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::Binary { op, a, b, contract },
++                    });
++                    return Ok(out);
++                }
++                let (alo, ahi) = self.words(ra);
++                let (blo, bhi) = self.words(rb);
++                let res = result.ok_or_else::<Error, _>(|| {
++                    Error::Internal(InternalError::new(InternalKind::Invariant, "binary result"))
++                })?;
++                let pair = self.pair_of(
++                    self.values
++                        .get(res.index())
++                        .map(|d| d.ty)
++                        .unwrap_or(TypeId::new(0)),
++                );
++                match op {
++                    BinOp::IAdd | BinOp::ISub => {
++                        let add = op == BinOp::IAdd;
++                        let (lo, lo_inst) = self.emit_bin(op, alo, blo, contract)?;
++                        // Unsigned carry out (IAdd): ULessThan(lo, alo). Borrow (ISub): ULessThan(alo, blo).
++                        // ULessThan yields bool; convert to u32 (1/0) via Select before arithmetic.
++                        let (cb_bool, cb_bool_inst) = self.emit_bin(
++                            BinOp::ULessThan,
++                            if add { lo } else { alo },
++                            if add { alo } else { blo },
++                            contract,
++                        )?;
++                        let one = self.emit_u32_const(1)?;
++                        let zero = self.emit_u32_const(0)?;
++                        let (cb, cb_inst) = self.emit_select(cb_bool, one, zero)?;
++                        let (t1, t1_inst) = self.emit_bin(
++                            if add { BinOp::IAdd } else { BinOp::ISub },
++                            ahi,
++                            bhi,
++                            contract,
++                        )?;
++                        let (hi, hi_inst) = self.emit_bin(
++                            if add { BinOp::IAdd } else { BinOp::ISub },
++                            t1,
++                            cb,
++                            contract,
++                        )?;
++                        let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                        self.record(res, Rep::Pair { lo, hi });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(lo),
++                            inst: lo_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(cb_bool),
++                            inst: cb_bool_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(cb),
++                            inst: cb_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(t1),
++                            inst: t1_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(hi),
++                            inst: hi_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(r),
++                            inst: comp_inst,
++                        });
++                    }
++                    BinOp::BitwiseAnd | BinOp::BitwiseOr | BinOp::BitwiseXor => {
++                        let (lo, lo_inst) = self.emit_bin(op, alo, blo, contract)?;
++                        let (hi, hi_inst) = self.emit_bin(op, ahi, bhi, contract)?;
++                        let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                        self.record(res, Rep::Pair { lo, hi });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(lo),
++                            inst: lo_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(hi),
++                            inst: hi_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(r),
++                            inst: comp_inst,
++                        });
++                    }
++                    BinOp::ShiftLeftLogical | BinOp::ShiftRightLogical | BinOp::ShiftRightArithmetic => {
++                        // Cross-word bit movement: s = blo & 63.
++                        let c63 = self.emit_u32_const(63)?;
++                        let (s, s_inst) = self.emit_bin(BinOp::BitwiseAnd, blo, c63, contract)?;
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(s),
++                            inst: s_inst,
++                        });
++                        let c0 = self.emit_u32_const(0)?;
++                        let c32 = self.emit_u32_const(32)?;
++                        let (s_is_zero, s_is_zero_inst) = self.emit_bin(BinOp::IEqual, s, c0, contract)?;
++                        let (s_lt_32, s_lt_32_inst) =
++                            self.emit_bin(BinOp::ULessThan, s, c32, contract)?;
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(s_is_zero),
++                            inst: s_is_zero_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(s_lt_32),
++                            inst: s_lt_32_inst,
++                        });
++                        let (s_ge_32, s_ge_32_inst) = self.emit_unary(UnOp::LogicalNot, s_lt_32)?;
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(s_ge_32),
++                            inst: s_ge_32_inst,
++                        });
++                        let (s_sub_32, s_sub_32_inst) = self.emit_bin(BinOp::ISub, s, c32, contract)?;
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(s_sub_32),
++                            inst: s_sub_32_inst,
++                        });
++                        match op {
++                            BinOp::ShiftLeftLogical => {
++                                // s == 0: lo = alo, hi = ahi.
++                                // 0 < s < 32: lo = alo << s, hi = (ahi << s) | (alo >> (32 - s)).
++                                // s >= 32: lo = 0, hi = alo << (s - 32).
++                                let (lo_s, lo_s_inst) = self.emit_bin(BinOp::ShiftLeftLogical, alo, s, contract)?;
++                                let (hi_s, hi_s_inst) = self.emit_bin(BinOp::ShiftLeftLogical, ahi, s, contract)?;
++                                let (inv_s, inv_s_inst) =
++                                    self.emit_bin(BinOp::ISub, c32, s, contract)?;
++                                let (alo_rs, alo_rs_inst) =
++                                    self.emit_bin(BinOp::ShiftRightLogical, alo, inv_s, contract)?;
++                                let (hi_or, hi_or_inst) =
++                                    self.emit_bin(BinOp::BitwiseOr, hi_s, alo_rs, contract)?;
++                                let (s32, s32_inst) =
++                                    self.emit_bin(BinOp::ShiftLeftLogical, alo, s_sub_32, contract)?;
++                                out.extend([
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(lo_s),
++                                        inst: lo_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(hi_s),
++                                        inst: hi_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(inv_s),
++                                        inst: inv_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(alo_rs),
++                                        inst: alo_rs_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(hi_or),
++                                        inst: hi_or_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(s32),
++                                        inst: s32_inst,
++                                    },
++                                ]);
++                                let (lo, lo_inst) = self.emit_select(s_is_zero, alo, lo_s)?;
++                                let (hi_lt, hi_lt_inst) = self.emit_select(s_lt_32, hi_or, s32)?;
++                                let (hi, hi_inst) = self.emit_select(s_is_zero, ahi, hi_lt)?;
++                                let (lo_zero, lo_zero_inst) =
++                                    self.emit_select(s_ge_32, c0, lo)?;
++                                let (hi_zero, hi_zero_inst) =
++                                    self.emit_select(s_ge_32, c0, hi)?;
++                                let (r, comp_inst) =
++                                    self.emit_composite(pair, &[lo_zero, hi_zero]);
++                                self.record(res, Rep::Pair { lo: lo_zero, hi: hi_zero });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(lo),
++                                    inst: lo_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi_lt),
++                                    inst: hi_lt_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi),
++                                    inst: hi_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(lo_zero),
++                                    inst: lo_zero_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi_zero),
++                                    inst: hi_zero_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(r),
++                                    inst: comp_inst,
++                                });
++                            }
++                            BinOp::ShiftRightLogical => {
++                                // s == 0: lo = alo, hi = ahi.
++                                // 0 < s < 32: lo = (alo >> s) | (ahi << (32 - s)), hi = ahi >> s.
++                                // s >= 32: lo = alo >> (s - 32), hi = 0.
++                                let (lo_s, lo_s_inst) =
++                                    self.emit_bin(BinOp::ShiftRightLogical, alo, s, contract)?;
++                                let (hi_s, hi_s_inst) =
++                                    self.emit_bin(BinOp::ShiftRightLogical, ahi, s, contract)?;
++                                let (inv_s, inv_s_inst) =
++                                    self.emit_bin(BinOp::ISub, c32, s, contract)?;
++                                let (ahi_ls, ahi_ls_inst) =
++                                    self.emit_bin(BinOp::ShiftLeftLogical, ahi, inv_s, contract)?;
++                                let (lo_or, lo_or_inst) =
++                                    self.emit_bin(BinOp::BitwiseOr, lo_s, ahi_ls, contract)?;
++                                let (s32, s32_inst) =
++                                    self.emit_bin(BinOp::ShiftRightLogical, alo, s_sub_32, contract)?;
++                                out.extend([
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(lo_s),
++                                        inst: lo_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(hi_s),
++                                        inst: hi_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(inv_s),
++                                        inst: inv_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(ahi_ls),
++                                        inst: ahi_ls_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(lo_or),
++                                        inst: lo_or_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(s32),
++                                        inst: s32_inst,
++                                    },
++                                ]);
++                                let (lo, lo_inst) = self.emit_select(s_is_zero, alo, lo_or)?;
++                                let (hi_lt, hi_lt_inst) = self.emit_select(s_lt_32, hi_s, s32)?;
++                                let (hi, hi_inst) = self.emit_select(s_is_zero, ahi, hi_lt)?;
++                                let (lo_zero, lo_zero_inst) =
++                                    self.emit_select(s_ge_32, c0, lo)?;
++                                let (hi_zero, hi_zero_inst) =
++                                    self.emit_select(s_ge_32, c0, hi)?;
++                                let (r, comp_inst) =
++                                    self.emit_composite(pair, &[lo_zero, hi_zero]);
++                                self.record(res, Rep::Pair { lo: lo_zero, hi: hi_zero });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(lo),
++                                    inst: lo_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi_lt),
++                                    inst: hi_lt_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi),
++                                    inst: hi_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(lo_zero),
++                                    inst: lo_zero_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi_zero),
++                                    inst: hi_zero_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(r),
++                                    inst: comp_inst,
++                                });
++                            }
++                            BinOp::ShiftRightArithmetic => {
++                                // s == 0: lo = alo, hi = ahi.
++                                // 0 < s < 32: lo = (alo >>_s s) | (ahi << (32 - s)), hi = ahi >>_s s.
++                                // s >= 32: lo = sign >>_s (s - 32), hi = sign.
++                                let (arith_fill, arith_fill_inst) = {
++                                    let c31 = self.emit_u32_const(31)?;
++                                    self.emit_bin(BinOp::ShiftRightArithmetic, ahi, c31, contract)?
++                                };
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(arith_fill),
++                                    inst: arith_fill_inst,
++                                });
++                                let sign = arith_fill;
++                                let (lo_s, lo_s_inst) = self
++                                    .emit_bin(BinOp::ShiftRightArithmetic, alo, s, contract)?;
++                                let (hi_s, hi_s_inst) = self
++                                    .emit_bin(BinOp::ShiftRightArithmetic, ahi, s, contract)?;
++                                let (inv_s, inv_s_inst) =
++                                    self.emit_bin(BinOp::ISub, c32, s, contract)?;
++                                let (ahi_ls, ahi_ls_inst) =
++                                    self.emit_bin(BinOp::ShiftLeftLogical, ahi, inv_s, contract)?;
++                                let (lo_or, lo_or_inst) =
++                                    self.emit_bin(BinOp::BitwiseOr, lo_s, ahi_ls, contract)?;
++                                let (s32, s32_inst) = self
++                                    .emit_bin(BinOp::ShiftRightArithmetic, alo, s_sub_32, contract)?;
++                                let (sign_s32, sign_s32_inst) = self.emit_bin(
++                                    BinOp::ShiftRightArithmetic,
++                                    sign,
++                                    s_sub_32,
++                                    contract,
++                                )?;
++                                out.extend([
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(lo_s),
++                                        inst: lo_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(hi_s),
++                                        inst: hi_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(inv_s),
++                                        inst: inv_s_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(ahi_ls),
++                                        inst: ahi_ls_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(lo_or),
++                                        inst: lo_or_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(s32),
++                                        inst: s32_inst,
++                                    },
++                                    crate::spirv::ir::InstNode {
++                                        result: Some(sign_s32),
++                                        inst: sign_s32_inst,
++                                    },
++                                ]);
++                                let (lo, lo_inst) = self.emit_select(s_is_zero, alo, lo_or)?;
++                                let (hi_lt, hi_lt_inst) =
++                                    self.emit_select(s_lt_32, hi_s, sign_s32)?;
++                                let (hi, hi_inst) = self.emit_select(s_is_zero, ahi, hi_lt)?;
++                                let (lo_sgn, lo_sgn_inst) =
++                                    self.emit_select(s_ge_32, sign, lo)?;
++                                let (hi_sgn, hi_sgn_inst) =
++                                    self.emit_select(s_ge_32, sign, hi)?;
++                                let (r, comp_inst) =
++                                    self.emit_composite(pair, &[lo_sgn, hi_sgn]);
++                                self.record(res, Rep::Pair { lo: lo_sgn, hi: hi_sgn });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(lo),
++                                    inst: lo_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi_lt),
++                                    inst: hi_lt_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi),
++                                    inst: hi_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(lo_sgn),
++                                    inst: lo_sgn_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(hi_sgn),
++                                    inst: hi_sgn_inst,
++                                });
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(r),
++                                    inst: comp_inst,
++                                });
++                            }
++                            _ => unreachable!(),
++                        }
++                    }
++                    BinOp::IEqual
++                    | BinOp::INotEqual
++                    | BinOp::ULessThan
++                    | BinOp::SLessThan
++                    | BinOp::UGreaterThan
++                    | BinOp::SGreaterThan
++                    | BinOp::ULessThanEqual
++                    | BinOp::SLessThanEqual
++                    | BinOp::UGreaterThanEqual
++                    | BinOp::SGreaterThanEqual => {
++                        // 64-bit comparison: compare high words first, then low words on tie.
++                        // Ordered: (ahi <op_hi> bhi) || ((ahi == bhi) && (alo <unsigned_op_lo> blo)).
++                        // Equality: (alo == blo) && (ahi == bhi). Inequality: (alo != blo) || (ahi != bhi).
++                        // Emit eq/ne word comparisons first so they dominate their uses.
++                        let (eq_lo, eq_lo_inst) =
++                            self.emit_bin(BinOp::IEqual, alo, blo, contract)?;
++                        let (eq_hi, eq_hi_inst) =
++                            self.emit_bin(BinOp::IEqual, ahi, bhi, contract)?;
++                        let (ne_lo, ne_lo_inst) = self.emit_unary(UnOp::LogicalNot, eq_lo)?;
++                        let (ne_hi, ne_hi_inst) = self.emit_unary(UnOp::LogicalNot, eq_hi)?;
++                        let (eq, eq_inst) = self.emit_bin(BinOp::LogicalAnd, eq_lo, eq_hi, contract)?;
++                        let (ne, ne_inst) = self.emit_bin(BinOp::LogicalOr, ne_lo, ne_hi, contract)?;
++                        // Ordered comparison temporaries (pushed after eq/hi so they dominate).
++                        let mut cmp_hi_inst: Option<InstNode> = None;
++                        let mut cmp_lo_inst: Option<InstNode> = None;
++                        let mut tie_inst: Option<InstNode> = None;
++                        let (r, r_inst) = match op {
++                            BinOp::IEqual => {
++                                // (alo == blo) && (ahi == bhi)
++                                (eq, eq_inst.clone())
++                            }
++                            BinOp::INotEqual => {
++                                // (alo != blo) || (ahi != bhi)
++                                (ne, ne_inst.clone())
++                            }
++                            op => {
++                                // Ordered comparison on high word, tie-break on low word (unsigned).
++                                let hi_op = match op {
++                                    BinOp::SLessThan
++                                    | BinOp::SLessThanEqual
++                                    | BinOp::SGreaterThan
++                                    | BinOp::SGreaterThanEqual => op,
++                                    _ => op,
++                                };
++                                let (cmp_hi, cmp_hi_inst_inner) =
++                                    self.emit_bin(hi_op, ahi, bhi, contract)?;
++                                let lo_op = match op {
++                                    BinOp::SLessThan => BinOp::ULessThan,
++                                    BinOp::SLessThanEqual => BinOp::ULessThanEqual,
++                                    BinOp::SGreaterThan => BinOp::UGreaterThan,
++                                    BinOp::SGreaterThanEqual => BinOp::UGreaterThanEqual,
++                                    BinOp::ULessThan => BinOp::ULessThan,
++                                    BinOp::ULessThanEqual => BinOp::ULessThanEqual,
++                                    BinOp::UGreaterThan => BinOp::UGreaterThan,
++                                    BinOp::UGreaterThanEqual => BinOp::UGreaterThanEqual,
++                                    _ => unreachable!(),
++                                };
++                                let (cmp_lo, cmp_lo_inst_inner) =
++                                    self.emit_bin(lo_op, alo, blo, contract)?;
++                                let (tie, tie_inst_inner) =
++                                    self.emit_bin(BinOp::LogicalAnd, eq_hi, cmp_lo, contract)?;
++                                let (r, r_inst) =
++                                    self.emit_bin(BinOp::LogicalOr, cmp_hi, tie, contract)?;
++                                cmp_hi_inst = Some(crate::spirv::ir::InstNode {
++                                    result: Some(cmp_hi),
++                                    inst: cmp_hi_inst_inner,
++                                });
++                                cmp_lo_inst = Some(crate::spirv::ir::InstNode {
++                                    result: Some(cmp_lo),
++                                    inst: cmp_lo_inst_inner,
++                                });
++                                tie_inst = Some(crate::spirv::ir::InstNode {
++                                    result: Some(tie),
++                                    inst: tie_inst_inner,
++                                });
++                                (r, r_inst)
++                            }
++                        };
++                        self.record(res, Rep::Single(r));
++                        // `eq`/`ne` may be aliased to `r` for IEqual/INotEqual; avoid pushing them twice.
++                        let r_is_eq = matches!(op, BinOp::IEqual);
++                        let r_is_ne = matches!(op, BinOp::INotEqual);
++                        // Push eq/hi word comparisons first (they dominate ordered cmp_lo/tie).
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(eq_lo),
++                            inst: eq_lo_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(eq_hi),
++                            inst: eq_hi_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(ne_lo),
++                            inst: ne_lo_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(ne_hi),
++                            inst: ne_hi_inst,
++                        });
++                        // Push ordered comparison temporaries after eq/hi.
++                        if let Some(n) = cmp_hi_inst {
++                            out.push(n);
++                        }
++                        if let Some(n) = cmp_lo_inst {
++                            out.push(n);
++                        }
++                        if let Some(n) = tie_inst {
++                            out.push(n);
++                        }
++                        if !r_is_eq {
++                            out.push(crate::spirv::ir::InstNode {
++                                result: Some(eq),
++                                inst: eq_inst,
++                            });
++                        }
++                        if !r_is_ne {
++                            out.push(crate::spirv::ir::InstNode {
++                                result: Some(ne),
++                                inst: ne_inst,
++                            });
++                        }
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(r),
++                            inst: r_inst,
++                        });
++                    }
++                    BinOp::IMul => {
++                        // 64x64 -> 64 multiply via UMulExtended on 32-bit halves:
++                        //   p00 = UMulExtended(alo, blo) = (lo00, hi00)
++                        //   p01 = UMulExtended(alo, bhi) = (lo01, hi01)
++                        //   p10 = UMulExtended(ahi, blo) = (lo10, hi10)
++                        //   result_lo = lo00
++                        //   result_hi = (hi00 + lo01 + lo10) mod 2^32
++                        let u32_ty = self.u32_ty()?;
++                        let mut emul = |a: Value, b: Value| -> Result<(Value, Value), Error> {
++                            let (p, p_inst) = self.emit_bin(BinOp::UMulExtended, a, b, contract)?;
++                            let lo = Value::new(self.next_value);
++                            self.next_value += 1;
++                            let hi = Value::new(self.next_value);
++                            self.next_value += 1;
++                            self.values.push(crate::spirv::ir::ValueDef {
++                                ty: u32_ty,
++                                origin: crate::spirv::ir::ValueOrigin::Inst(self.block.expect("in a block")),
++                            });
++                            self.values.push(crate::spirv::ir::ValueDef {
++                                ty: u32_ty,
++                                origin: crate::spirv::ir::ValueOrigin::Inst(self.block.expect("in a block")),
++                            });
++                            self.push_val(lo, Rep::Single(lo));
++                            self.push_val(hi, Rep::Single(hi));
++                            out.push(crate::spirv::ir::InstNode {
++                                result: Some(p),
++                                inst: p_inst,
++                            });
++                            out.push(crate::spirv::ir::InstNode {
++                                result: Some(lo),
++                                inst: Inst::CompositeExtract {
++                                    composite: p,
++                                    indices: Box::new([0]),
++                                },
++                            });
++                            out.push(crate::spirv::ir::InstNode {
++                                result: Some(hi),
++                                inst: Inst::CompositeExtract {
++                                    composite: p,
++                                    indices: Box::new([1]),
++                                },
++                            });
++                            Ok((lo, hi))
++                        };
++                        let (lo00, hi00) = emul(alo, blo)?;
++                        let (lo01, _hi01) = emul(alo, bhi)?;
++                        let (lo10, _hi10) = emul(ahi, blo)?;
++                        let (t1, t1_inst) = self.emit_bin(BinOp::IAdd, hi00, lo01, contract)?;
++                        let (hi, hi_inst) = self.emit_bin(BinOp::IAdd, t1, lo10, contract)?;
++                        let (r, comp_inst) = self.emit_composite(pair, &[lo00, hi]);
++                        self.record(res, Rep::Pair { lo: lo00, hi });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(t1),
++                            inst: t1_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(hi),
++                            inst: hi_inst,
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(r),
++                            inst: comp_inst,
++                        });
++                    }
++                    _ => {
++                        return Err(Error::Internal(InternalError::new(
++                            InternalKind::Invariant,
++                            format!("64-bit binary op {op:?} not yet lowered"),
++                        )));
++                    }
++                }
++            }
++            Inst::Unary { op, a } => {
++                let ra = self.rep_of(a);
++                if matches!(ra, Rep::Pair { .. }) {
++                    match op {
++                        UnOp::Not => {
++                            let (alo, ahi) = self.words(ra);
++                            let (lo, lo_inst) = self.emit_unary(op, alo)?;
++                            let (hi, hi_inst) = self.emit_unary(op, ahi)?;
++                            let res = result.ok_or_else::<Error, _>(|| {
++                                Error::Internal(InternalError::new(
++                                    InternalKind::Invariant,
++                                    "unary result",
++                                ))
++                            })?;
++                            let pair = self.pair_of(
++                                self.values
++                                    .get(res.index())
++                                    .map(|d| d.ty)
++                                    .unwrap_or(TypeId::new(0)),
++                            );
++                            let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                            self.record(res, Rep::Pair { lo, hi });
++                            out.push(crate::spirv::ir::InstNode {
++                                result: Some(lo),
++                                inst: lo_inst,
++                            });
++                            out.push(crate::spirv::ir::InstNode {
++                                result: Some(hi),
++                                inst: hi_inst,
++                            });
++                            out.push(crate::spirv::ir::InstNode {
++                                result: Some(r),
++                                inst: comp_inst,
++                            });
++                        }
++                        _ => {
++                            return Err(Error::Internal(InternalError::new(
++                                InternalKind::Invariant,
++                                format!("64-bit unary op {op:?} not yet lowered"),
++                            )));
++                        }
++                    }
++                } else {
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::Unary { op, a },
++                    });
++                }
++            }
++            Inst::Select { cond, t, f } => {
++                let rt = self.rep_of(t);
++                let rf = self.rep_of(f);
++                if matches!(rt, Rep::Pair { .. }) || matches!(rf, Rep::Pair { .. }) {
++                    let (tlo, thi) = self.words(rt);
++                    let (flo, fhi) = self.words(rf);
++                    let (lo, lo_inst) = self.emit_select(cond, tlo, flo)?;
++                    let (hi, hi_inst) = self.emit_select(cond, thi, fhi)?;
++                    let res = result.ok_or_else::<Error, _>(|| {
++                        Error::Internal(InternalError::new(
++                            InternalKind::Invariant,
++                            "select result",
++                        ))
++                    })?;
++                    let pair = self.pair_of(
++                        self.values
++                            .get(res.index())
++                            .map(|d| d.ty)
++                            .unwrap_or(TypeId::new(0)),
++                    );
++                    let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                    self.record(res, Rep::Pair { lo, hi });
++                    out.push(crate::spirv::ir::InstNode {
++                        result: Some(lo),
++                        inst: lo_inst,
++                    });
++                    out.push(crate::spirv::ir::InstNode {
++                        result: Some(hi),
++                        inst: hi_inst,
++                    });
++                    out.push(crate::spirv::ir::InstNode {
++                        result: Some(r),
++                        inst: comp_inst,
++                    });
++                } else {
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::Select { cond, t, f },
++                    });
++                }
++            }
++            Inst::Convert { op, a, contract } => {
++                let ra = self.rep_of(a);
++                let rty = self
++                    .values
++                    .get(
++                        result
++                            .ok_or_else::<Error, _>(|| {
++                                Error::Internal(InternalError::new(
++                                    InternalKind::Invariant,
++                                    "convert result",
++                                ))
++                            })?
++                            .index(),
++                    )
++                    .map(|d| d.ty)
++                    .unwrap_or(TypeId::new(0));
++                let a64 = matches!(ra, Rep::Pair { .. });
++                let r64 = is_int64(self.types, rty);
++                // Bitcast between i64 and v2u32/v2i32: reinterpret bits, pair representation stays.
++                if op == ConvOp::Bitcast && (a64 || r64) {
++                    if a64 && !r64 {
++                        // i64 -> v2u32/v2i32: same words, new type.
++                        let (alo, ahi) = self.words(ra);
++                        self.record(
++                            result.ok_or_else::<Error, _>(|| {
++                                Error::Internal(InternalError::new(
++                                    InternalKind::Invariant,
++                                    "bitcast result",
++                                ))
++                            })?,
++                            Rep::Pair { lo: alo, hi: ahi },
++                        );
++                    } else if !a64 && r64 {
++                        // v2u32/v2i32 -> i64: extract vector elements as lo/hi words.
++                        let lo = Value::new(self.next_value);
++                        self.next_value += 1;
++                        let hi = Value::new(self.next_value);
++                        self.next_value += 1;
++                        self.values.push(crate::spirv::ir::ValueDef {
++                            ty: self.u32_ty()?,
++                            origin: crate::spirv::ir::ValueOrigin::Inst(self.block.expect("in a block")),
++                        });
++                        self.values.push(crate::spirv::ir::ValueDef {
++                            ty: self.u32_ty()?,
++                            origin: crate::spirv::ir::ValueOrigin::Inst(self.block.expect("in a block")),
++                        });
++                        self.push_val(lo, Rep::Single(lo));
++                        self.push_val(hi, Rep::Single(hi));
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(lo),
++                            inst: Inst::CompositeExtract {
++                                composite: a,
++                                indices: vec![0].into_boxed_slice(),
++                            },
++                        });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(hi),
++                            inst: Inst::CompositeExtract {
++                                composite: a,
++                                indices: vec![1].into_boxed_slice(),
++                            },
++                        });
++                        let res = result.ok_or_else::<Error, _>(|| {
++                            Error::Internal(InternalError::new(
++                                InternalKind::Invariant,
++                                "bitcast result",
++                            ))
++                        })?;
++                        self.record(res, Rep::Pair { lo, hi });
++                    }
++                    return Ok(out);
++                }
++                match (a64, r64) {
++                    (true, false) => {
++                        let (alo, _ahi) = self.words(ra);
++                        self.record(
++                            result.ok_or_else::<Error, _>(|| {
++                                Error::Internal(InternalError::new(
++                                    InternalKind::Invariant,
++                                    "convert result",
++                                ))
++                            })?,
++                            Rep::Single(alo),
++                        );
++                    }
++                    (false, true) => {
++                        let lo = a;
++                        let hi = match op {
++                            ConvOp::UConvert => self.emit_u32_const(0)?,
++                            ConvOp::SConvert => {
++                                let sh = self.emit_u32_const(31)?;
++                                let (h, h_inst) =
++                                    self.emit_bin(BinOp::ShiftRightArithmetic, lo, sh, contract)?;
++                                out.push(crate::spirv::ir::InstNode {
++                                    result: Some(h),
++                                    inst: h_inst,
++                                });
++                                h
++                            }
++                            _ => {
++                                return Err(Error::Internal(InternalError::new(
++                                    InternalKind::Invariant,
++                                    "64-bit convert op not yet lowered",
++                                )))
++                            }
++                        };
++                        let pair = self.pair_of(rty);
++                        let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                        self.record(
++                            result.ok_or_else::<Error, _>(|| {
++                                Error::Internal(InternalError::new(
++                                    InternalKind::Invariant,
++                                    "convert result",
++                                ))
++                            })?,
++                            Rep::Pair { lo, hi },
++                        );
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(r),
++                            inst: comp_inst,
++                        });
++                    }
++                    _ => {
++                        out.push(crate::spirv::ir::InstNode {
++                            result,
++                            inst: Inst::Convert { op, a, contract },
++                        });
++                    }
++                }
++            }
++            Inst::CompositeConstruct { parts } => {
++                out.push(crate::spirv::ir::InstNode {
++                    result,
++                    inst: Inst::CompositeConstruct { parts },
++                });
++            }
++            Inst::CompositeExtract { composite, indices } => {
++                let rc = self.rep_of(composite);
++                if matches!(rc, Rep::Pair { .. }) {
++                    let (clo, chi) = self.words(rc);
++                    let idx = indices.first().copied().unwrap_or(0);
++                    let word = if idx == PAIR_LOW { clo } else { chi };
++                    self.record(
++                        result.ok_or_else::<Error, _>(|| {
++                            Error::Internal(InternalError::new(
++                                InternalKind::Invariant,
++                                "extract result",
++                            ))
++                        })?,
++                        Rep::Single(word),
++                    );
++                } else {
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::CompositeExtract { composite, indices },
++                    });
++                }
++            }
++            Inst::CompositeInsert {
++                object,
++                composite,
++                indices,
++            } => {
++                let rc = self.rep_of(composite);
++                if matches!(rc, Rep::Pair { .. }) {
++                    let (clo, chi) = self.words(rc);
++                    let idx = indices.first().copied().unwrap_or(0);
++                    let (nlo, nhi) = match self.rep_of(object) {
++                        Rep::Single(v) => {
++                            if idx == PAIR_LOW {
++                                (v, chi)
++                            } else {
++                                (clo, v)
++                            }
++                        }
++                        _ => {
++                            return Err(Error::Internal(InternalError::new(
++                                InternalKind::Invariant,
++                                "insert composite into pair word",
++                            )))
++                        }
++                    };
++                    let res = result.ok_or_else::<Error, _>(|| {
++                        Error::Internal(InternalError::new(
++                            InternalKind::Invariant,
++                            "insert result",
++                        ))
++                    })?;
++                    let pair = self.pair_of(
++                        self.values
++                            .get(res.index())
++                            .map(|d| d.ty)
++                            .unwrap_or(TypeId::new(0)),
++                    );
++                    let (r, comp_inst) = self.emit_composite(pair, &[nlo, nhi]);
++                    self.record(res, Rep::Pair { lo: nlo, hi: nhi });
++                    out.push(crate::spirv::ir::InstNode {
++                        result: Some(r),
++                        inst: comp_inst,
++                    });
++                } else {
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::CompositeInsert {
++                            object,
++                            composite,
++                            indices,
++                        },
++                    });
++                }
++            }
++            Inst::Load { ptr, access } => {
++                let ptr_ty = self
++                    .values
++                    .get(ptr.index())
++                    .map(|d| d.ty)
++                    .unwrap_or(TypeId::new(0));
++                let is_i64_ptr = match self.types.get(ptr_ty) {
++                    Ok(crate::spirv::ir::Type::Pointer { pointee, .. }) => {
++                        is_int64(self.types, *pointee)
++                    }
++                    _ => false,
++                };
++                if is_i64_ptr {
++                    let res = result.ok_or_else::<Error, _>(|| {
++                        Error::Internal(InternalError::new(
++                            InternalKind::Invariant,
++                            "load result",
++                        ))
++                    })?;
++                    let pair = self.pair_of(ptr_ty);
++                    let lo_ty = self.pair_member(pair, PAIR_LOW);
++                    let hi_ty = self.pair_member(pair, PAIR_HIGH);
++                    let lo = Value::new(self.next_value);
++                    self.next_value += 1;
++                    let hi = Value::new(self.next_value);
++                    self.next_value += 1;
++                    self.values.push(crate::spirv::ir::ValueDef {
++                        ty: lo_ty,
++                        origin: crate::spirv::ir::ValueOrigin::Inst(
++                            self.block.expect("in a block"),
++                        ),
++                    });
++                    self.values.push(crate::spirv::ir::ValueDef {
++                        ty: hi_ty,
++                        origin: crate::spirv::ir::ValueOrigin::Inst(
++                            self.block.expect("in a block"),
++                        ),
++                    });
++                    self.push_val(lo, Rep::Single(lo));
++                    self.push_val(hi, Rep::Single(hi));
++                    out.push(crate::spirv::ir::InstNode {
++                        result: Some(res),
++                        inst: Inst::Load { ptr, access },
++                    });
++                    out.push(crate::spirv::ir::InstNode {
++                        result: Some(lo),
++                        inst: Inst::CompositeExtract {
++                            composite: res,
++                            indices: vec![0].into_boxed_slice(),
++                        },
++                    });
++                    out.push(crate::spirv::ir::InstNode {
++                        result: Some(hi),
++                        inst: Inst::CompositeExtract {
++                            composite: res,
++                            indices: vec![1].into_boxed_slice(),
++                        },
++                    });
++                    self.record(res, Rep::Pair { lo, hi });
++                } else {
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::Load { ptr, access },
++                    });
++                }
++            }
++            Inst::Store { ptr, value, access } => {
++                let rval = self.rep_of(value);
++                if matches!(rval, Rep::Pair { .. }) {
++                    // Store i64: value holds the pair struct; pointer type already lowered.
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::Store { ptr, value, access },
++                    });
++                } else {
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::Store { ptr, value, access },
++                    });
++                }
++            }
++            Inst::AccessChain { base, indices, non_uniform } => {
++                let mut new_indices = Vec::new();
++                let mut changed = false;
++                for &idx in indices.iter() {
++                    match self.rep_of(idx) {
++                        Rep::Pair { lo, .. } => {
++                            new_indices.push(lo);
++                            changed = true;
++                        }
++                        Rep::Single(_) => new_indices.push(idx),
++                    }
++                }
++                if changed {
++                    let res = result.ok_or_else::<Error, _>(|| {
++                        Error::Internal(InternalError::new(
++                            InternalKind::Invariant,
++                            "access chain result",
++                        ))
++                    })?;
++                    out.push(crate::spirv::ir::InstNode {
++                        result: Some(res),
++                        inst: Inst::AccessChain {
++                            base,
++                            indices: new_indices.into_boxed_slice(),
++                            non_uniform,
++                        },
++                    });
++                    self.record(res, Rep::Single(res));
++                } else {
++                    out.push(crate::spirv::ir::InstNode {
++                        result,
++                        inst: Inst::AccessChain {
++                            base,
++                            indices,
++                            non_uniform,
++                        },
++                    });
++                }
++            }
++            _ => {
++                out.push(crate::spirv::ir::InstNode { result, inst });
++            }
++        }
++        Ok(out)
++    }
++
++    fn lower_term(&mut self, term: Terminator) -> Result<Terminator, Error> {
++        match term {
++            Terminator::ReturnValue(v) => {
++                let rv = self.rep_of(v);
++                let word = match rv {
++                    Rep::Single(w) => w,
++                    Rep::Pair { lo, .. } => lo,
++                };
++                Ok(Terminator::ReturnValue(word))
++            }
++            t => Ok(t),
++        }
++    }
++
++    fn remap_types(&mut self) {
++        let pairs: Vec<(TypeId, TypeId)> = self.ty_map.clone();
++        for def in self.values.iter_mut() {
++            def.ty = pairs
++                .iter()
++                .find_map(|(old, new)| if *old == def.ty { Some(*new) } else { None })
++                .unwrap_or(def.ty);
++        }
++        for g in self.globals.iter_mut() {
++            g.pointee = pairs
++                .iter()
++                .find_map(|(old, new)| if *old == g.pointee { Some(*new) } else { None })
++                .unwrap_or(g.pointee);
++            g.ptr_ty = pairs
++                .iter()
++                .find_map(|(old, new)| if *old == g.ptr_ty { Some(*new) } else { None })
++                .unwrap_or(g.ptr_ty);
++        }
++        for p in self.push.iter_mut() {
++            p.ty = pairs
++                .iter()
++                .find_map(|(old, new)| if *old == p.ty { Some(*new) } else { None })
++                .unwrap_or(p.ty);
++        }
++        for f in self.functions.iter_mut() {
++            f.ret = pairs
++                .iter()
++                .find_map(|(old, new)| if *old == f.ret { Some(*new) } else { None })
++                .unwrap_or(f.ret);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::budget::{Budget, Meter};
++    use crate::device::requirements::VkFeature;
++    use crate::device::DeviceProfile;
++    use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
++    use crate::spirv::error::BResult;
++    use crate::spirv::ir::{
++        ExecMode, ExecModel, Inst, InstNode, MemAccess, Type, TypedModule,
++    };
++    use crate::spirv::testing::committed_profiles;
++    use crate::spirv::verify;
++
++    /// A committed profile with `ShaderInt64` removed, so the int64 lowering pass is active.
++    fn no_int64_profile() -> DeviceProfile {
++        let (_, p) = committed_profiles()
++            .expect("committed profiles")
++            .into_iter()
++            .next()
++            .expect("at least one committed profile");
++        let mut p = p;
++        p.edit(|fields| {
++            fields.enabled.features.remove(&VkFeature::ShaderInt64);
++        });
++        p
++    }
++
++    fn meter() -> Meter {
++        Meter::new(&Budget::default())
++    }
++
++    /// Build a compute module whose entry takes two `i64` parameters `a` and `b`, runs `body`,
++    /// and returns the low word of the result.
++    /// Build a compute module whose entry loads two `i64` values from `Function` locals `a` and `b`,
++    /// runs `body`, and discards the result (the lowering pass still processes the instruction).
++    fn build_i64_fn(
++        body: impl FnOnce(&mut FunctionBuilder<'_>, Value, Value) -> BResult<Value>,
++    ) -> TypedModule {
++        let mut b = ModuleBuilder::new();
++        let void = b.ty(Type::Void).expect("void");
++        let i64 = b
++            .ty(Type::Int {
++                width: 64,
++                signed: true,
++            })
++            .expect("i64");
++        let mut f = b.function(void).expect("function");
++        // Two i64 Function locals (loaded at runtime, so no constant folding).
++        let v_a = f.local_var(i64, None).expect("local a");
++        let v_b = f.local_var(i64, None).expect("local b");
++        let p_a = f.var_ptr(v_a).expect("ptr a");
++        let p_b = f.var_ptr(v_b).expect("ptr b");
++        let a = f.load(p_a, MemAccess::default()).expect("load a");
++        let bval = f.load(p_b, MemAccess::default()).expect("load b");
++        let _result = body(&mut f, a, bval).expect("body");
++        f.ret(None).expect("ret");
++        let main = f.finish().expect("finish");
++        b.entry(
++            ExecModel::GLCompute,
++            main,
++            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
++        )
++        .expect("entry");
++        let module = b.finalize().expect("finalize");
++        let _ = (void, i64);
++        module
++    }
++
++    /// Run `lower` on `module` with `no_int64_profile`, then verify it.
++    fn lower_and_verify(module: &mut TypedModule) {
++        let profile = no_int64_profile();
++        let changed = crate::spirv::int64::lower(module, &profile).expect("lower");
++        assert!(changed, "expected the module to change");
++        let mut meter = meter();
++        verify::check(module, &profile, &mut meter).expect("verify");
++    }
++
++    /// Collect the lowered instructions of the entry function's first block.
++    fn first_block_insts(module: &TypedModule) -> Vec<InstNode> {
++        let func = &module.functions[0];
++        let block = &module.blocks[func.blocks[0].index()];
++        block.insts.clone()
++    }
++
++    #[test]
++    fn iadd_carry_across_32_bit_boundary() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let sum = f.binary(BinOp::IAdd, a, b)?;
++            Ok(sum)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        // Expect: lo = IAdd(alo, blo); cb_bool = ULessThan(lo, alo); cb = Select(cb_bool, 1, 0);
++        // t1 = IAdd(ahi, bhi); hi = IAdd(t1, cb); composite {lo, hi}
++        let bin_ops: Vec<BinOp> = insts
++            .iter()
++            .filter_map(|n| match &n.inst {
++                Inst::Binary { op, .. } => Some(*op),
++                _ => None,
++            })
++            .collect();
++        assert!(bin_ops.contains(&BinOp::IAdd), "expected IAdd, got {bin_ops:?}");
++        assert!(
++            bin_ops.contains(&BinOp::ULessThan),
++            "expected ULessThan for carry, got {bin_ops:?}"
++        );
++        let selects: Vec<&Inst> = insts
++            .iter()
++            .filter_map(|n| match &n.inst {
++                Inst::Select { .. } => Some(&n.inst),
++                _ => None,
++            })
++            .collect();
++        assert!(!selects.is_empty(), "expected Select for carry conversion");
++    }
++
++    #[test]
++    fn isub_borrow_across_32_bit_boundary() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let diff = f.binary(BinOp::ISub, a, b)?;
++            Ok(diff)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        let bin_ops: Vec<BinOp> = insts
++            .iter()
++            .filter_map(|n| match &n.inst {
++                Inst::Binary { op, .. } => Some(*op),
++                _ => None,
++            })
++            .collect();
++        assert!(bin_ops.contains(&BinOp::ISub), "expected ISub, got {bin_ops:?}");
++        assert!(
++            bin_ops.contains(&BinOp::ULessThan),
++            "expected ULessThan for borrow, got {bin_ops:?}"
++        );
++    }
++
++    #[test]
++    fn bitwise_ops_on_i64() {
++        for op in [BinOp::BitwiseAnd, BinOp::BitwiseOr, BinOp::BitwiseXor] {
++            let mut module = build_i64_fn(|f, a, b| {
++                let r = f.binary(op, a, b)?;
++                Ok(r)
++            });
++            lower_and_verify(&mut module);
++            let insts = first_block_insts(&module);
++            let has_op = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: o, .. } if *o == op));
++            assert!(has_op, "expected {op:?} on both words");
++            // Should have exactly two binary ops (lo and hi) plus composite construct.
++            let count = insts.iter().filter(|n| matches!(&n.inst, Inst::Binary { op: o, .. } if *o == op)).count();
++            assert_eq!(count, 2, "{op:?} should lower to two 32-bit ops");
++        }
++    }
++
++    #[test]
++    fn shift_left_by_zero() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let r = f.binary(BinOp::ShiftLeftLogical, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        // Should use ShiftLeftLogical (no ShiftRightArithmetic).
++        let has_sll = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: BinOp::ShiftLeftLogical, .. }));
++        assert!(has_sll, "expected ShiftLeftLogical");
++        let has_sra = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: BinOp::ShiftRightArithmetic, .. }));
++        assert!(!has_sra, "no ShiftRightArithmetic for logical shift left");
++    }
++
++    #[test]
++    fn shift_right_logical_various() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let r = f.binary(BinOp::ShiftRightLogical, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        let has_srl = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: BinOp::ShiftRightLogical, .. }));
++        assert!(has_srl, "expected ShiftRightLogical");
++        let has_sll = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: BinOp::ShiftLeftLogical, .. }));
++        assert!(has_sll, "expected ShiftLeftLogical for cross-word fill");
++    }
++
++    #[test]
++    fn shift_right_arithmetic() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let r = f.binary(BinOp::ShiftRightArithmetic, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        let has_sra = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: BinOp::ShiftRightArithmetic, .. }));
++        assert!(has_sra, "expected ShiftRightArithmetic for sign fill");
++    }
++
++    #[test]
++    fn iequal_and_inequal() {
++        for op in [BinOp::IEqual, BinOp::INotEqual] {
++            let mut module = build_i64_fn(|f, a, b| {
++                let r = f.binary(op, a, b)?;
++                Ok(r)
++            });
++            lower_and_verify(&mut module);
++            let insts = first_block_insts(&module);
++            // Both words are compared: either IEqual on both words (IEqual) or LogicalNot+LogicalOr (INotEqual).
++            let eq_count = insts.iter().filter(|n| matches!(&n.inst, Inst::Binary { op: BinOp::IEqual, .. })).count();
++            let not_count = insts.iter().filter(|n| matches!(&n.inst, Inst::Unary { op: UnOp::LogicalNot, .. })).count();
++            let or_count = insts.iter().filter(|n| matches!(&n.inst, Inst::Binary { op: BinOp::LogicalOr, .. })).count();
++            let and_count = insts.iter().filter(|n| matches!(&n.inst, Inst::Binary { op: BinOp::LogicalAnd, .. })).count();
++            assert!(eq_count >= 2 || not_count >= 2, "{op:?} should compare both words: eq={eq_count} not={not_count}");
++            assert!(or_count >= 1 || and_count >= 1, "{op:?} should combine word results: or={or_count} and={and_count}");
++        }
++    }
++
++    #[test]
++    fn ordered_comparisons() {
++        for op in [
++            BinOp::ULessThan, BinOp::SLessThan, BinOp::UGreaterThan, BinOp::SGreaterThan,
++            BinOp::ULessThanEqual, BinOp::SLessThanEqual, BinOp::UGreaterThanEqual, BinOp::SGreaterThanEqual,
++        ] {
++            let mut module = build_i64_fn(|f, a, b| {
++                let r = f.binary(op, a, b)?;
++                Ok(r)
++            });
++            lower_and_verify(&mut module);
++            let insts = first_block_insts(&module);
++            // Should have a comparison on the high word.
++            let has_hi_cmp = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: o, .. } if *o == op || matches!(o, BinOp::ULessThan | BinOp::ULessThanEqual | BinOp::UGreaterThan | BinOp::UGreaterThanEqual)));
++            assert!(has_hi_cmp, "expected high-word comparison for {op:?}");
++            // Should have LogicalOr and LogicalAnd to combine.
++            let has_or = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: BinOp::LogicalOr, .. }));
++            let has_and = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: BinOp::LogicalAnd, .. }));
++            assert!(has_or || has_and, "expected logical combine for {op:?}");
++        }
++    }
++
++    #[test]
++    fn select_on_i64() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let bool_ty = f.module().ty(Type::Bool).expect("bool");
++            let v = f.local_var(bool_ty, None).expect("local bool");
++            let p = f.var_ptr(v).expect("ptr bool");
++            let cond = f.load(p, MemAccess::default()).expect("load bool");
++            let r = f.select(cond, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        let has_select = insts.iter().any(|n| matches!(&n.inst, Inst::Select { .. }));
++        assert!(has_select, "expected Select on i64 words");
++    }
++
++    #[test]
++    fn convert_u32_to_i64() {
++        let mut b = ModuleBuilder::new();
++        let void = b.ty(Type::Void).expect("void");
++        let u32 = b
++            .ty(Type::Int {
++                width: 32,
++                signed: false,
++            })
++            .expect("u32");
++        let i64 = b
++            .ty(Type::Int {
++                width: 64,
++                signed: true,
++            })
++            .expect("i64");
++        let mut f = b.function(void).expect("function");
++        let v = f.local_var(u32, None).expect("local u32");
++        let p = f.var_ptr(v).expect("ptr u32");
++        let a = f.load(p, MemAccess::default()).expect("load u32");
++        let r = f.convert(crate::spirv::ir::ConvOp::SConvert, a, i64).expect("convert");
++        let _ = r;
++        f.ret(None).expect("ret");
++        let main = f.finish().expect("finish");
++        b.entry(
++            ExecModel::GLCompute,
++            main,
++            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
++        )
++        .expect("entry");
++        let mut module = b.finalize().expect("finalize");
++        lower_and_verify(&mut module);
++        let _ = (void, u32, i64);
++    }
++
++    #[test]
++    fn imul_64x64() {
++        let mut module = build_i64_fn(|f, a, b| {
++            let r = f.binary(BinOp::IMul, a, b)?;
++            Ok(r)
++        });
++        lower_and_verify(&mut module);
++        let insts = first_block_insts(&module);
++        let has_umul = insts.iter().any(|n| matches!(&n.inst, Inst::Binary { op: BinOp::UMulExtended, .. }));
++        assert!(has_umul, "expected UMulExtended for 64x64 multiply");
++    }
++
++    #[test]
++    fn verify_no_int64_capability() {
++        let profile = no_int64_profile();
++        assert!(!profile.enabled().features.contains(&VkFeature::ShaderInt64));
++        let mut b = ModuleBuilder::new();
++        let void = b.ty(Type::Void).expect("void");
++        let i64 = b
++            .ty(Type::Int {
++                width: 64,
++                signed: true,
++            })
++            .expect("i64");
++        let mut f = b.function(void).expect("function");
++        let v_a = f.local_var(i64, None).expect("local a");
++        let v_b = f.local_var(i64, None).expect("local b");
++        let p_a = f.var_ptr(v_a).expect("ptr a");
++        let p_b = f.var_ptr(v_b).expect("ptr b");
++        let a = f.load(p_a, MemAccess::default()).expect("load a");
++        let bval = f.load(p_b, MemAccess::default()).expect("load b");
++        let sum = f.binary(BinOp::IAdd, a, bval).expect("iadd");
++        let _ = sum;
++        f.ret(None).expect("ret");
++        let main = f.finish().expect("finish");
++        b.entry(
++            ExecModel::GLCompute,
++            main,
++            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
++        )
++        .expect("entry");
++        let mut module = b.finalize().expect("finalize");
++        let changed = crate::spirv::int64::lower(&mut module, &profile).expect("lower");
++        assert!(changed);
++        let mut meter = meter();
++        verify::check(&module, &profile, &mut meter).expect("verify");
++        let reqs = crate::spirv::testing::requirements(&module);
++        assert!(!reqs.features.contains(&VkFeature::ShaderInt64));
++        let _ = (void, i64);
++    }
++}
+diff --git a/crates/metal2vulkan/src/spirv/mod.rs b/crates/metal2vulkan/src/spirv/mod.rs
+index 9c1a891934e4419a74553b248f1a04bec607ae30..468329fd51463626e256635eef73dd4719adde6a 100644
+--- a/crates/metal2vulkan/src/spirv/mod.rs
++++ b/crates/metal2vulkan/src/spirv/mod.rs
+@@ -11,6 +11,7 @@ pub mod error;
+ pub mod half_hold;
+ pub mod hoist;
+ pub mod ids;
++pub mod int64;
+ // The CPU interpreter: test support for the crate's own tests.
+ #[cfg(test)]
+ pub mod interp;

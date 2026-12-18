@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Fri, 18 Dec 2026 18:47:41 +0300
+Subject: [PATCH] TEMP: log all Translation-* refusal details
+
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+index ba97d9c14b53e2803b8e1cfc409fa1efb2548e1f..41f02929619b9eedf1712b4e6b34528f155b6074 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -444,7 +444,7 @@ pub fn refusal_detail(sel: &'static str, error: &rt::Error, what: Option<&dyn st
+     let Some(name) = super::diag::refusal_name(error) else {
+         return;
+     };
+-    if first_named(name.clone()) {
++    if first_named(name.clone()) || name.starts_with("Translation-") {
+         say(&detail_line(sel, error, &name, what));
+     }
+ }

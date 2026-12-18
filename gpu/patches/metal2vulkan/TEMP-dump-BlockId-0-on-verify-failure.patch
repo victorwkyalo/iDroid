@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Fri, 18 Dec 2026 18:47:41 +0300
+Subject: [PATCH] TEMP: dump BlockId(0) on verify failure
+
+---
+ crates/metal2vulkan/src/pipeline/compile.rs | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 565699031acbd38dd99de4f738f77063102903db..d9343d34b252b18593bf39c025e57e4c4aa8d86b 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -3146,9 +3146,22 @@ fn lower_bounded<K>(
+     // Lower 64-bit integers to 32-bit pairs where the profile lacks `shaderInt64`, so the
+     // verifier never sees `ExceedsProfile(Feature(ShaderInt64))`.
+     let _lowered = crate::spirv::int64::lower(&mut module, p)?;
++    let verified = match crate::spirv::verify::verify(&module, p, m) {
++        Ok(v) => v,
++        Err(e) => {
++            if let Some(b0) = module.blocks().first() {
++                eprintln!("VERIFY FAIL: {e:?}");
++                eprintln!("  values[29] = {:?}", module.values().get(29));
++                eprintln!("  b0.phis = {:?}", b0.phis);
++                eprintln!("  b0.insts = {:?}", b0.insts);
++                eprintln!("  b0.term = {:?}", b0.term);
++            }
++            return Err(e);
++        }
++    };
+     let stats = crate::pipeline::artifact::ModuleStats {
+         entry_weight,
+-        ..crate::spirv::verify::verify(&module, p, m)?
++        ..verified
+     };
+     let kept = keep(&module);
+     let symbols =

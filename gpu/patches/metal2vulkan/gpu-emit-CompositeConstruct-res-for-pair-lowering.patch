@@ -1,0 +1,259 @@
+diff --git i/crates/metal2vulkan/src/spirv/int64.rs w/crates/metal2vulkan/src/spirv/int64.rs
+index 76ae381..a281053 100644
+--- i/crates/metal2vulkan/src/spirv/int64.rs
++++ w/crates/metal2vulkan/src/spirv/int64.rs
+@@ -541,14 +541,30 @@ impl<'a> Ctx<'a> {
+         }
+     }
+ 
+-    /// Emit a composite construct: append value def, return `(result value, Inst node)`.
+-    fn emit_composite(&mut self, ty: TypeId, parts: &[Value]) -> (Value, Inst) {
+-        let res = Value::new(self.next_value);
+-        self.next_value += 1;
+-        self.values.push(crate::spirv::ir::ValueDef {
+-            ty,
+-            origin: crate::spirv::ir::ValueOrigin::Inst(self.block.expect("in a block")),
+-        });
++    /// Emit a composite construct: return `(result value, Inst node)`.
++    ///
++    /// When `result` is `Some(res)`, the composite defines `res` instead of allocating a fresh,
++    /// otherwise unreferenced value: `res` already carries a `ValueDef` (its origin names this
++    /// block), so no value def is pushed and `res` is registered as the composite's result. When
++    /// `result` is `None`, a fresh value is allocated and defined as before.
++    fn emit_composite(
++        &mut self,
++        result: Option<Value>,
++        ty: TypeId,
++        parts: &[Value],
++    ) -> (Value, Inst) {
++        let res = match result {
++            Some(r) => r,
++            None => {
++                let r = Value::new(self.next_value);
++                self.next_value += 1;
++                self.values.push(crate::spirv::ir::ValueDef {
++                    ty,
++                    origin: crate::spirv::ir::ValueOrigin::Inst(self.block.expect("in a block")),
++                });
++                r
++            }
++        };
+         self.push_val(res, Rep::Single(res));
+         (
+             res,
+@@ -622,7 +638,7 @@ impl<'a> Ctx<'a> {
+                             cb,
+                             contract,
+                         )?;
+-                        let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                        let (r, comp_inst) = self.emit_composite(Some(res), pair, &[lo, hi]);
+                         self.record(res, Rep::Pair { lo, hi });
+                         out.push(crate::spirv::ir::InstNode {
+                             result: Some(lo),
+@@ -652,7 +668,7 @@ impl<'a> Ctx<'a> {
+                     BinOp::BitwiseAnd | BinOp::BitwiseOr | BinOp::BitwiseXor => {
+                         let (lo, lo_inst) = self.emit_bin(op, alo, blo, contract)?;
+                         let (hi, hi_inst) = self.emit_bin(op, ahi, bhi, contract)?;
+-                        let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                        let (r, comp_inst) = self.emit_composite(Some(res), pair, &[lo, hi]);
+                         self.record(res, Rep::Pair { lo, hi });
+                         out.push(crate::spirv::ir::InstNode {
+                             result: Some(lo),
+@@ -1163,7 +1179,7 @@ impl<'a> Ctx<'a> {
+                         let (lo10, _hi10) = emul(ahi, blo)?;
+                         let (t1, t1_inst) = self.emit_bin(BinOp::IAdd, hi00, lo01, contract)?;
+                         let (hi, hi_inst) = self.emit_bin(BinOp::IAdd, t1, lo10, contract)?;
+-                        let (r, comp_inst) = self.emit_composite(pair, &[lo00, hi]);
++                        let (r, comp_inst) = self.emit_composite(Some(res), pair, &[lo00, hi]);
+                         self.record(res, Rep::Pair { lo: lo00, hi });
+                         out.push(crate::spirv::ir::InstNode {
+                             result: Some(t1),
+@@ -1206,7 +1222,7 @@ impl<'a> Ctx<'a> {
+                                     .map(|d| d.ty)
+                                     .unwrap_or(TypeId::new(0)),
+                             );
+-                            let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                            let (r, comp_inst) = self.emit_composite(Some(res), pair, &[lo, hi]);
+                             self.record(res, Rep::Pair { lo, hi });
+                             out.push(crate::spirv::ir::InstNode {
+                                 result: Some(lo),
+@@ -1255,7 +1271,7 @@ impl<'a> Ctx<'a> {
+                             .map(|d| d.ty)
+                             .unwrap_or(TypeId::new(0)),
+                     );
+-                    let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
++                    let (r, comp_inst) = self.emit_composite(Some(res), pair, &[lo, hi]);
+                     self.record(res, Rep::Pair { lo, hi });
+                     out.push(crate::spirv::ir::InstNode {
+                         result: Some(lo),
+@@ -1297,17 +1313,21 @@ impl<'a> Ctx<'a> {
+                 // Bitcast between i64 and v2u32/v2i32: reinterpret bits, pair representation stays.
+                 if op == ConvOp::Bitcast && (a64 || r64) {
+                     if a64 && !r64 {
+-                        // i64 -> v2u32/v2i32: same words, new type.
++                        // i64 -> v2u32/v2i32: same words, new type. Define `res` with a
++                        // CompositeConstruct so later CompositeExtracts never read an undefined value.
+                         let (alo, ahi) = self.words(ra);
+-                        self.record(
+-                            result.ok_or_else::<Error, _>(|| {
+-                                Error::Internal(InternalError::new(
+-                                    InternalKind::Invariant,
+-                                    "bitcast result",
+-                                ))
+-                            })?,
+-                            Rep::Pair { lo: alo, hi: ahi },
+-                        );
++                        let res = result.ok_or_else::<Error, _>(|| {
++                            Error::Internal(InternalError::new(
++                                InternalKind::Invariant,
++                                "bitcast result",
++                            ))
++                        })?;
++                        let (r, comp_inst) = self.emit_composite(Some(res), rty, &[alo, ahi]);
++                        self.record(res, Rep::Pair { lo: alo, hi: ahi });
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(r),
++                            inst: comp_inst,
++                        });
+                     } else if !a64 && r64 {
+                         // v2u32/v2i32 -> i64: extract vector elements as lo/hi words.
+                         let lo = Value::new(self.next_value);
+@@ -1401,16 +1421,14 @@ impl<'a> Ctx<'a> {
+                             }
+                         };
+                         let pair = self.pair_of(rty);
+-                        let (r, comp_inst) = self.emit_composite(pair, &[lo, hi]);
+-                        self.record(
+-                            result.ok_or_else::<Error, _>(|| {
+-                                Error::Internal(InternalError::new(
+-                                    InternalKind::Invariant,
+-                                    "convert result",
+-                                ))
+-                            })?,
+-                            Rep::Pair { lo, hi },
+-                        );
++                        let res = result.ok_or_else::<Error, _>(|| {
++                            Error::Internal(InternalError::new(
++                                InternalKind::Invariant,
++                                "convert result",
++                            ))
++                        })?;
++                        let (r, comp_inst) = self.emit_composite(Some(res), pair, &[lo, hi]);
++                        self.record(res, Rep::Pair { lo, hi });
+                         out.push(crate::spirv::ir::InstNode {
+                             result: Some(r),
+                             inst: comp_inst,
+@@ -1488,7 +1506,7 @@ impl<'a> Ctx<'a> {
+                             .map(|d| d.ty)
+                             .unwrap_or(TypeId::new(0)),
+                     );
+-                    let (r, comp_inst) = self.emit_composite(pair, &[nlo, nhi]);
++                    let (r, comp_inst) = self.emit_composite(Some(res), pair, &[nlo, nhi]);
+                     self.record(res, Rep::Pair { lo: nlo, hi: nhi });
+                     out.push(crate::spirv::ir::InstNode {
+                         result: Some(r),
+@@ -2060,6 +2078,104 @@ mod tests {
+         assert!(has_select, "expected Select on i64 words");
+     }
+ 
++    #[test]
++    fn select_on_i64_then_composite_extract() {
++        use crate::spirv::ids::{BlockId, Value};
++        use crate::spirv::ir::{Inst, InstNode, ValueOrigin};
++
++        let mut b = ModuleBuilder::new();
++        let void = b.ty(Type::Void).expect("void");
++        let i64 = b
++            .ty(Type::Int {
++                width: 64,
++                signed: true,
++            })
++            .expect("i64");
++        let bool_ty = b.ty(Type::Bool).expect("bool");
++        let mut f = b.function(void).expect("function");
++        let v_a = f.local_var(i64, None).expect("local a");
++        let v_b = f.local_var(i64, None).expect("local b");
++        let v_c = f.local_var(bool_ty, None).expect("local cond");
++        let p_a = f.var_ptr(v_a).expect("ptr a");
++        let p_b = f.var_ptr(v_b).expect("ptr b");
++        let p_c = f.var_ptr(v_c).expect("ptr cond");
++        let a = f.load(p_a, MemAccess::default()).expect("load a");
++        let bval = f.load(p_b, MemAccess::default()).expect("load b");
++        let cond = f.load(p_c, MemAccess::default()).expect("load cond");
++        let r = f.select(cond, a, bval).expect("select");
++        f.ret(None).expect("ret");
++        let main = f.finish().expect("finish");
++        b.entry(
++            ExecModel::GLCompute,
++            main,
++            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
++        )
++        .expect("entry");
++        let mut module = b.finalize().expect("finalize");
++
++        let profile = no_int64_profile();
++        let changed = crate::spirv::int64::lower(&mut module, &profile).expect("lower");
++        assert!(changed, "expected the module to change");
++        let mut pre_meter = meter();
++        verify::check(&module, &profile, &mut pre_meter).expect("verify before extract");
++
++        // u32 type (unchanged by lowering: only i64 types were remapped).
++        let u32_ty = module
++            .types()
++            .iter()
++            .find_map(|(id, ty)| match ty {
++                Type::Int {
++                    width: 32,
++                    signed: false,
++                } => Some(id),
++                _ => None,
++            })
++            .expect("u32 type");
++
++        // Append a CompositeExtract reading the lo word of the i64 pair result `r`. Without the
++        // CompositeConstruct that lowering now emits for `r`, the verifier rejects `r` as an
++        // undefined value.
++        let block_id = module.functions()[0].blocks[0];
++        let extract_res = Value::new(module.values.len() as u32);
++        module.values.push(crate::spirv::ir::ValueDef {
++            ty: u32_ty,
++            origin: ValueOrigin::Inst(block_id),
++        });
++        module.blocks[block_id.index()]
++            .insts
++            .push(crate::spirv::ir::InstNode {
++                result: Some(extract_res),
++                inst: Inst::CompositeExtract {
++                    composite: r,
++                    indices: Box::new([0]),
++                },
++            });
++
++        // Re-verifying must now succeed: `r` has a defining CompositeConstruct instruction.
++        let mut post_meter = meter();
++        verify::check(&module, &profile, &mut post_meter).expect("verify after extract");
++
++        let insts = first_block_insts(&module);
++        // The i64 pair result of the select has exactly one CompositeConstruct defining instruction.
++        let construct_count = insts
++            .iter()
++            .filter(|n| matches!(&n.inst, Inst::CompositeConstruct { .. }))
++            .count();
++        assert_eq!(
++            construct_count, 1,
++            "expected 1 CompositeConstruct for the select's i64 pair, got {construct_count}"
++        );
++        // Two CompositeExtracts per i64 load (a and b), plus the appended read of `r`.
++        let extract_count = insts
++            .iter()
++            .filter(|n| matches!(&n.inst, Inst::CompositeExtract { .. }))
++            .count();
++        assert_eq!(
++            extract_count, 5,
++            "expected 5 CompositeExtracts: 4 for the two i64 loads + 1 appended read, got {extract_count}"
++        );
++    }
++
+     #[test]
+     fn convert_u32_to_i64() {
+         let mut b = ModuleBuilder::new();

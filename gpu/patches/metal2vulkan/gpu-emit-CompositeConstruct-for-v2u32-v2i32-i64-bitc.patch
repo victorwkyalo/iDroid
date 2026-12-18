@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Fri, 18 Dec 2026 20:15:03 +0300
+Subject: [PATCH] gpu: emit CompositeConstruct for v2u32/v2i32->i64 bitcast
+ result
+
+Fix the metal2vulkan IR verifier failure on Mali-G68:
+VERIFY FAIL: Undefined { value: Value(29), block: BlockId(0) }.
+
+The v2u32/v2i32 -> i64 bitcast arm recorded the i64 pair result as
+Rep::Pair { lo, hi } without emitting a defining instruction for it, so a
+later CompositeExtract { composite: res } observed an undefined value.
+
+Emit an Inst::CompositeConstruct { parts: [lo, hi] } defining instruction
+for the result right before self.record, matching the shift-lowering
+pattern that already emits a composite construct for its pair result.
+
+Add a regression test, bitcast_v2u32_to_i64_then_composite_extract, which
+lowers a v2u32->i64 bitcast, appends a CompositeExtract reading the pair
+result, and re-verifies. It fails without the fix with
+Rule(Undefined { value: ..., block: BlockId(0) }) and passes with it.
+
+Verified with cargo test -p metal2vulkan --lib spirv::int64 (21 passed)
+and cargo clippy -p metal2vulkan --all-features -D warnings (clean).
+
+Signed-off-by: Victor Kyalo <victorwkyalo@gmail.com>
+---
+ crates/metal2vulkan/src/spirv/int64.rs | 124 +++++++++++++++++++++++--
+ 1 file changed, 114 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/spirv/int64.rs b/crates/metal2vulkan/src/spirv/int64.rs
+index 6582530b2b7adc4d65e838c3b531174fe27ef04a..76ae3817b33a64cd8db662c3f1fadc6e22ac6fa8 100644
+--- a/crates/metal2vulkan/src/spirv/int64.rs
++++ b/crates/metal2vulkan/src/spirv/int64.rs
+@@ -1348,6 +1348,14 @@ impl<'a> Ctx<'a> {
+                                 "bitcast result",
+                             ))
+                         })?;
++                        // Emit a defining instruction for `res` so the verifier never sees an
++                        // undefined value when a later CompositeExtract reads `composite: res`.
++                        out.push(crate::spirv::ir::InstNode {
++                            result: Some(res),
++                            inst: Inst::CompositeConstruct {
++                                parts: Box::new([lo, hi]),
++                            },
++                        });
+                         self.record(res, Rep::Pair { lo, hi });
+                     }
+                     return Ok(out);
+@@ -1620,11 +1628,9 @@ impl<'a> Ctx<'a> {
+             }
+             _ => {
+                 let mut bad: Option<Value> = None;
+-                inst.for_each_value_mut(|v| {
+-                    match self.rep_of(*v) {
+-                        Rep::Single(w) => *v = w,
+-                        Rep::Pair { .. } => bad = Some(*v),
+-                    }
++                inst.for_each_value_mut(|v| match self.rep_of(*v) {
++                    Rep::Single(w) => *v = w,
++                    Rep::Pair { .. } => bad = Some(*v),
+                 });
+                 if let Some(v) = bad {
+                     return Err(Error::Internal(InternalError::new(
+@@ -1639,11 +1645,9 @@ impl<'a> Ctx<'a> {
+     }
+ 
+     fn lower_term(&mut self, mut term: Terminator) -> Result<Terminator, Error> {
+-        term.for_each_value_mut(|v| {
+-            match self.rep_of(*v) {
+-                Rep::Single(w) => *v = w,
+-                Rep::Pair { lo, .. } => *v = lo,
+-            }
++        term.for_each_value_mut(|v| match self.rep_of(*v) {
++            Rep::Single(w) => *v = w,
++            Rep::Pair { lo, .. } => *v = lo,
+         });
+         Ok(term)
+     }
+@@ -2493,4 +2497,104 @@ mod tests {
+             "expected 2 CompositeExtracts (lo and hi words), got {extract_count}"
+         );
+     }
++
++    #[test]
++    fn bitcast_v2u32_to_i64_then_composite_extract() {
++        use crate::spirv::ids::{BlockId, Value};
++        use crate::spirv::ir::{Inst, InstNode, ValueOrigin};
++
++        let mut b = ModuleBuilder::new();
++        let void = b.ty(Type::Void).expect("void");
++        let u32 = b
++            .ty(Type::Int {
++                width: 32,
++                signed: false,
++            })
++            .expect("u32");
++        let i64 = b
++            .ty(Type::Int {
++                width: 64,
++                signed: true,
++            })
++            .expect("i64");
++        let v2u32 = b.ty(Type::Vector { elem: u32, len: 2 }).expect("v2u32");
++        let mut f = b.function(void).expect("function");
++        let v_a = f.local_var(v2u32, None).expect("local a");
++        let p_a = f.var_ptr(v_a).expect("ptr a");
++        let a = f.load(p_a, MemAccess::default()).expect("load v2u32");
++        let cast = f
++            .convert(crate::spirv::ir::ConvOp::Bitcast, a, i64)
++            .expect("bitcast");
++        f.ret(None).expect("ret");
++        let main = f.finish().expect("finish");
++        b.entry(
++            ExecModel::GLCompute,
++            main,
++            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
++        )
++        .expect("entry");
++        let mut module = b.finalize().expect("finalize");
++
++        let profile = no_int64_profile();
++        let changed = crate::spirv::int64::lower(&mut module, &profile).expect("lower");
++        assert!(changed, "expected the module to change");
++        let mut pre_meter = meter();
++        verify::check(&module, &profile, &mut pre_meter).expect("verify before extract");
++
++        // Find the u32 type id (unchanged by lowering: only i64 types were remapped).
++        let u32_ty = module
++            .types()
++            .iter()
++            .find_map(|(id, ty)| match ty {
++                Type::Int {
++                    width: 32,
++                    signed: false,
++                } => Some(id),
++                _ => None,
++            })
++            .expect("u32 type");
++
++        // Append a CompositeExtract reading the lo word of the i64 pair result `cast`. Without the
++        // CompositeConstruct defining instruction that the lowering now emits for `cast`, the
++        // verifier rejects `cast` as an undefined value (Value(29) in the field report).
++        let block_id = module.functions()[0].blocks[0];
++        let extract_res = Value::new(module.values.len() as u32);
++        module.values.push(crate::spirv::ir::ValueDef {
++            ty: u32_ty,
++            origin: ValueOrigin::Inst(block_id),
++        });
++        module.blocks[block_id.index()]
++            .insts
++            .push(crate::spirv::ir::InstNode {
++                result: Some(extract_res),
++                inst: Inst::CompositeExtract {
++                    composite: cast,
++                    indices: Box::new([0]),
++                },
++            });
++
++        // Re-verifying must now succeed: `cast` has a defining CompositeConstruct instruction.
++        let mut post_meter = meter();
++        verify::check(&module, &profile, &mut post_meter).expect("verify after extract");
++
++        let insts = first_block_insts(&module);
++        // The i64 pair result has exactly one CompositeConstruct defining instruction.
++        let construct_count = insts
++            .iter()
++            .filter(|n| matches!(&n.inst, Inst::CompositeConstruct { .. }))
++            .count();
++        assert_eq!(
++            construct_count, 1,
++            "expected 1 CompositeConstruct for the i64 pair, got {construct_count}"
++        );
++        // lo and hi words extracted during lowering, plus the appended read of `cast`.
++        let extract_count = insts
++            .iter()
++            .filter(|n| matches!(&n.inst, Inst::CompositeExtract { .. }))
++            .count();
++        assert_eq!(
++            extract_count, 3,
++            "expected 3 CompositeExtracts: 2 for the lo/hi words + 1 appended read, got {extract_count}"
++        );
++    }
+ }

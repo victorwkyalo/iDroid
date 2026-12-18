@@ -55,3 +55,4 @@ gpu-fix-Int64-shifts-bitcast-phi-ResultOrigin-and-ad.patch
 gpu-add-Int64-lowering-tests-for-shifts-ordered-comp.patch
 gpu-remap-SSA-operands-in-int64-lower_inst-fallback-.patch
 TEMP-dump-BlockId-0-on-verify-failure.patch
+gpu-emit-CompositeConstruct-for-v2u32-v2i32-i64-bitc.patch

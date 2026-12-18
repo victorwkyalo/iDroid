@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Kyalo <victorwkyalo@gmail.com>
+Date: Fri, 18 Dec 2026 11:37:32 +0300
+Subject: [PATCH] gpu: remap SSA operands in int64 lower_inst fallback and
+ lower_term
+
+---
+ crates/metal2vulkan/src/spirv/int64.rs | 33 ++++++++++++++++----------
+ 1 file changed, 21 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/spirv/int64.rs b/crates/metal2vulkan/src/spirv/int64.rs
+index 13fee8a67abcb58ffe45dfe0b48742fe663b132f..6582530b2b7adc4d65e838c3b531174fe27ef04a 100644
+--- a/crates/metal2vulkan/src/spirv/int64.rs
++++ b/crates/metal2vulkan/src/spirv/int64.rs
+@@ -567,7 +567,7 @@ impl<'a> Ctx<'a> {
+ 
+     fn lower_inst(
+         &mut self,
+-        inst: Inst,
++        mut inst: Inst,
+         result: Option<Value>,
+     ) -> Result<Vec<crate::spirv::ir::InstNode>, Error> {
+         let mut out = Vec::new();
+@@ -1619,24 +1619,33 @@ impl<'a> Ctx<'a> {
+                 }
+             }
+             _ => {
++                let mut bad: Option<Value> = None;
++                inst.for_each_value_mut(|v| {
++                    match self.rep_of(*v) {
++                        Rep::Single(w) => *v = w,
++                        Rep::Pair { .. } => bad = Some(*v),
++                    }
++                });
++                if let Some(v) = bad {
++                    return Err(Error::Internal(InternalError::new(
++                        InternalKind::Invariant,
++                        format!("unhandled i64 pair operand {v:?} in {inst:?}"),
++                    )));
++                }
+                 out.push(crate::spirv::ir::InstNode { result, inst });
+             }
+         }
+         Ok(out)
+     }
+ 
+-    fn lower_term(&mut self, term: Terminator) -> Result<Terminator, Error> {
+-        match term {
+-            Terminator::ReturnValue(v) => {
+-                let rv = self.rep_of(v);
+-                let word = match rv {
+-                    Rep::Single(w) => w,
+-                    Rep::Pair { lo, .. } => lo,
+-                };
+-                Ok(Terminator::ReturnValue(word))
++    fn lower_term(&mut self, mut term: Terminator) -> Result<Terminator, Error> {
++        term.for_each_value_mut(|v| {
++            match self.rep_of(*v) {
++                Rep::Single(w) => *v = w,
++                Rep::Pair { lo, .. } => *v = lo,
+             }
+-            t => Ok(t),
+-        }
++        });
++        Ok(term)
+     }
+ 
+     fn remap_types(&mut self) {

@@ -12,6 +12,7 @@ BGR10_XR-blends-through-its-first-output-s-alpha-in-.patch
 The-two-subpass-own-inputs-form-is-Qualcomm-s-driver.patch
 With-rasterization-order-only-the-first-in-place-rea.patch
 Five-features-leave-the-floor-ARM-s-Mali-G715-and-Ma.patch
+gpu-move-16-bit-features-to-optional-floor-add-verif.patch
 A-small-floor-for-a-guest-that-draws-with-less-M2V_S.patch
 Uncovered-RGB10A8_2P_XR10-and-BGR10_XR-blends-are-lo.patch
 A-single-sample-R32Float-colour-that-cannot-blend-ad.patch

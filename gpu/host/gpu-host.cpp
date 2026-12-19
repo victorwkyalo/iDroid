@@ -350,8 +350,15 @@ struct Client {
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
 };
 
+// How long a present waits for its picture before it goes on without it.
+constexpr int kPresentDrawnMs = 50;
+// PanVK submits in bursts, so a frame's picture can arrive after the default wait.
+constexpr int kPresentDrawnPanVkMs = 250;
+
 class Host {
  public:
+  // Sets how long a present waits for its picture before the frame is left to the caller.
+  void set_present_drawn_ms(int ms) { present_drawn_ms_ = ms; }
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
@@ -3049,7 +3056,7 @@ class Host {
     display_out_->note_presented();
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
+    copy_changed_.wait_for(hold, std::chrono::milliseconds(present_drawn_ms_),
                            [&] { return pending->second != CopyState::kPending; });
     const CopyState state = pending->second;
     copies_.erase(pending);
@@ -3058,7 +3065,7 @@ class Host {
     if (drawn)
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-      say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
+      say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, present_drawn_ms_,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
     if (drawn && since_ns && period_ns && g_frame_hint) {
@@ -3253,7 +3260,7 @@ class Host {
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
-  static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
+  int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
@@ -3368,6 +3375,14 @@ static void start_binder_pool() {
   if (start) start();
 }
 
+// --present-wait-ms MS: positive milliseconds for a present's picture wait.
+static int parse_wait_ms(const char* s) {
+  char* end = nullptr;
+  long v = strtol(s, &end, 10);
+  if (!end || *end || v <= 0) return -1;
+  return static_cast<int>(v);
+}
+
 int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
@@ -3376,6 +3391,7 @@ int main(int argc, char** argv) {
   bool adapt = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
+  int present_wait_ms = 0;  // 0: default (250 for PanVK, 50 otherwise)
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -3405,6 +3421,8 @@ int main(int argc, char** argv) {
       driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--adapt")) {
       adapt = true;
+    } else if (!strcmp(argv[arg], "--present-wait-ms") && arg + 1 < argc) {
+      present_wait_ms = parse_wait_ms(argv[++arg]);
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
@@ -3432,11 +3450,29 @@ int main(int argc, char** argv) {
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
+            "  --present-wait-ms MS  how long a present waits for its picture before it goes on without it:\n"
+            "                   default 50 (250 for PanVK); IDROID_PRESENT_WAIT_MS overrides the default\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
     return 2;
   }
   const char* path = argv[arg];
+  if (present_wait_ms <= 0) {
+    const char* env = getenv("IDROID_PRESENT_WAIT_MS");
+    if (env && *env) {
+      int v = parse_wait_ms(env);
+      if (v < 0) {
+        fprintf(stderr, "gpu-host: IDROID_PRESENT_WAIT_MS takes a positive number of milliseconds\n");
+        return 2;
+      }
+      present_wait_ms = v;
+    }
+  }
+  if (present_wait_ms <= 0) {
+    const char* name = getenv("IDROID_VULKAN_DRIVER_NAME");
+    present_wait_ms = name && !strcmp(name, "libvulkan_panfrost.so")
+        ? kPresentDrawnPanVkMs : kPresentDrawnMs;
+  }
   if ((driver || adapt) && !use_driver(driver, adapt)) return 1;
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
@@ -3469,6 +3505,7 @@ int main(int argc, char** argv) {
   start_binder_pool();
   static Host host;
   static DisplayOut display(say);
+  host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   started.store(true);
